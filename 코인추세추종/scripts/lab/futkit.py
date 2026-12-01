@@ -25,16 +25,17 @@ def target(d, L=1.0, S=1.0):
     return L * e - S * np.where(d.g.to_numpy() < 0, 1 - e, 0.0)
 
 
-def simf(pack, x, fc, basis="나", start=K.START, sl_long=None, sl_short=None, reopen=False):
+def simf(pack, x, fc, basis="나", start=K.START, sl_long=None, sl_short=None, reopen=False, trail_long=None):
     """x 날마다의 목표 배수(일봉 색인과 같은 길이, 부호 있음). fc 선물 편도 비용.
     |x| ≤ 1 이면 1배 격리(증거금 = 포지션 금액), |x| > 1 이면 몫 전부가 증거금 — 진입가에서 1/배수 − MM 불리하면 청산.
     sl_long · sl_short 진입가에서 그만큼 불리하면 손절(다음 하루 판단 때 다시). 청산 · 손절 뒤에는 다음 판단 때 남은 돈으로 다시 잡는다.
+    trail_long 롱 진입 뒤 가장 높았던 값에서 그만큼 내리면 손절(높은 값은 그 봉을 본 뒤에 고친다).
     reopen 같은 방향으로 줄일 때 다 갚고 다시 잡는 것으로 수수료를 센다(실전 봇의 숏 · loopkit.sim 과 같은 셈 — 계산기 확인용).
     (평가액 곡선, 횟수, 청산 날짜)."""
     d, ho, hh, hl, lo, hi = pack
     F, fund, shi, slo = (d[k].to_numpy() for k in ("close", "fund", "s_high", "s_low"))
     i0 = int(np.searchsorted(d.index, pd.Timestamp(start))) - 1
-    cash, q, entry, x_last, liqp = 1.0, 0.0, 0.0, 0.0, 0.0
+    cash, q, entry, x_last, liqp, highm = 1.0, 0.0, 0.0, 0.0, 0.0, 0.0
     eq, liqs = [1.0], []
     cnt = dict(거래=0, 청산=0, 손절=0, 롱인날=0, 숏인날=0, 펀딩=0.0, 회전=0.0, 배수합=0.0, 날=0)
     for i in range(i0, len(d) - 1):
@@ -45,7 +46,7 @@ def simf(pack, x, fc, basis="나", start=K.START, sl_long=None, sl_short=None, r
             cash = E - fc * moved * F[i]
             cnt["거래"] += 1
             cnt["회전"] += abs(qn - q) * F[i] / E if E > 0 else 0.0
-            q, entry, x_last = qn, F[i], x[i]
+            q, entry, x_last, highm = qn, F[i], x[i], F[i]
             lev = max(1.0, abs(x[i]))
             liqp = entry * (1 - np.sign(q) * (1 / lev - MM)) if q else 0.0
         j = i + 1
@@ -55,10 +56,14 @@ def simf(pack, x, fc, basis="나", start=K.START, sl_long=None, sl_short=None, r
                 if q > 0:
                     low = hl[k] if basis == "가" else max(hl[k], slo[j])
                     stop = entry * (1 - sl_long) if sl_long else None
+                    if trail_long and (stop is None or highm * (1 - trail_long) > stop):
+                        stop = highm * (1 - trail_long)
                     if stop is not None and stop > liqp and low <= stop:
                         px, why = min(ho[k], stop), "손절"
                     elif low <= liqp:
                         px, why = liqp, "청산"
+                    else:
+                        highm = max(highm, hh[k] if basis == "가" else min(hh[k], shi[j]))
                 else:
                     top = hh[k] if basis == "가" else min(hh[k], shi[j])
                     stop = entry * (1 + sl_short) if sl_short else None

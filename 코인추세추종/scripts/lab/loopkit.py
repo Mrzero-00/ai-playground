@@ -57,9 +57,10 @@ def spot_pack(sym, rule="1h"):
     return intraday_pack(add_atr(d), m)
 
 
-def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_atr=None, start=START):
+def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_atr=None, start=START, spot_t=None, short_t=None):
     """sl 진입가 +sl 에 손절 · tp 진입가 −tp 에 익절 · trail 가장 낮았던 값에서 +trail 되오르면 정리 · be 이익이 be 를 넘은 뒤에는 진입가에 정리(본전).
     trail_atr 추적 폭을 ATR(20일) × trail_atr 로(마지막 하루 판단 때 값). start 그날 새로 시작.
+    spot_t · short_t 날마다의 현물 · 숏 목표 비중(일봉 색인과 같은 길이). 없으면 지금 봇(현물 e, 하락장이면 숏 1 − e).
     청산 기준 (나)에서는 손절 · 추적 · 본전 주문도 그날 현물 고가를 넘는 선물 체결가(순간 급등)로는 발동하지 않는다고 본다(2회차에서 고침).
     같은 1시간봉에서는 정리(손절 쪽)를 먼저 본다. 추적 · 본전의 기준 저가는 그 봉을 본 뒤에 고친다."""
     d, ho, hh, hl, lo, hi = pack
@@ -70,12 +71,13 @@ def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_
     eq, cnt, liqs = [1.0], dict(익절=0, 손절=0, 추적=0, 본전=0, 신호정리=0, 청산=0, 숏인날=0), []
     for i in range(i0, len(d) - 1):
         E = cash + sq * S[i] + hq * (entry - F[i])
-        want = (1 - e[i]) if g[i] < 0 else 0.0
-        if e[i] != e_last or want != m_last or (hq == 0 and want > 0):
-            diff = e[i] * E - sq * S[i]
+        es = e[i] if spot_t is None else spot_t[i]
+        want = ((1 - e[i]) if g[i] < 0 else 0.0) if short_t is None else short_t[i]
+        if es != e_last or want != m_last or (hq == 0 and want > 0):
+            diff = es * E - sq * S[i]
             if abs(diff) > 1e-12:
                 cash -= diff + sc * abs(diff)
-                sq = e[i] * E / S[i]
+                sq = es * E / S[i]
             N, cur = want * E, hq * F[i]
             if N == 0:
                 if hq > 0:
@@ -93,7 +95,7 @@ def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_
                 hq += add
                 cash -= fc * (N - cur)
                 lowm = min(lowm, F[i])
-            e_last, m_last = e[i], want
+            e_last, m_last = es, want
         j = i + 1
         if hq > 0:
             for k in range(lo[j], hi[j]):
@@ -127,6 +129,26 @@ def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_
             cnt["숏인날"] += 1
         eq.append(cash + sq * S[j] + hq * (entry - F[j]))
     return pd.Series(eq, index=d.index[i0:]), cnt, liqs
+
+
+def box_targets(d, n=20, k=2.0, side="양쪽"):
+    """횡보(g = 0)일 때 쉬는 돈 (1 − e) 로 박스권: 종가 < n일 평균 − k·σ 면 롱(현물 비중 1), > 평균 + k·σ 면 숏, 평균선에서 정리. (현물 목표, 숏 목표)."""
+    c, e, g = d.close.to_numpy(), d.ens.fillna(0.0).to_numpy(), d.g.to_numpy()
+    m, sd = d.close.rolling(n).mean().to_numpy(), d.close.rolling(n).std().to_numpy()
+    spot, short, pos = e.copy(), (1 - e) * (g < 0), 0
+    for i in range(len(c)):
+        if g[i] != 0 or np.isnan(sd[i]):
+            pos = 0
+            continue
+        if (pos == 1 and c[i] >= m[i]) or (pos == -1 and c[i] <= m[i]):
+            pos = 0
+        if pos == 0:
+            pos = 1 if (c[i] < m[i] - k * sd[i] and side != "숏만") else (-1 if (c[i] > m[i] + k * sd[i] and side != "롱만") else 0)
+        if pos == 1:
+            spot[i] = 1.0
+        elif pos == -1:
+            short[i] = 1 - e[i]
+    return spot, short
 
 
 def stats(eq):

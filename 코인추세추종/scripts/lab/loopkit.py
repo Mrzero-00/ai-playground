@@ -36,7 +36,9 @@ def intraday_pack(d, m):
 
 
 def spot1m(sym):
-    m = pd.read_csv(C.ML / f"spot1m_{sym}.csv", parse_dates=["time"], index_col="time")[["open", "high", "low"]].astype(float)
+    """현물 1분봉(2022 ~). `spot1m_<코인>_2020.csv`(2020 ~ 2021, fetch_1m_range.py)가 있으면 앞에 붙인다."""
+    files = [f for f in (C.ML / f"spot1m_{sym}_2020.csv", C.ML / f"spot1m_{sym}.csv") if f.exists()]
+    m = pd.concat([pd.read_csv(f, parse_dates=["time"], index_col="time")[["open", "high", "low"]] for f in files]).astype(float)
     m = m[~m.index.duplicated()].sort_index()
     return m[m.index < pd.Timestamp(END) + pd.Timedelta(days=1)]
 

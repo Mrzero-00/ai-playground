@@ -38,7 +38,8 @@ def bear_now(lr, j, st, p):
     return st == -1
 
 
-def sim(pack, tp, sl, cad, fc, sc, basis):
+def sim(pack, tp, sl, cad, fc, sc, basis, step=2):
+    """step = 장중 확인 간격(시간). short_sl.py 가 4 로 부른다."""
     d, ho, hh, hl, lo, hi = pack
     F, S, e, g, fund, shi = (d[k].to_numpy() for k in ("close", "s_close", "ens", "g", "fund", "s_high"))
     lr = np.log(F)
@@ -74,7 +75,7 @@ def sim(pack, tp, sl, cad, fc, sc, basis):
         j = i + 1
         frac, st = 1 - e[i], int(np.sign(g[i]))
         for n, k in enumerate(range(lo[j], hi[j])):
-            if hq == 0 and cad != "D" and n > 0 and n % 2 == 0 and frac > 0 and not wait:  # 2시간 확인: 잡기만
+            if hq == 0 and cad != "D" and n > 0 and n % step == 0 and frac > 0 and not wait:  # 장중 확인: 잡기만
                 if (bear if cad in ("H1", "H3") else bear_now(lr, j, st, ho[k])):
                     Ek = cash + sq * S[i]  # 현물은 전날 종가로 어림(숏 크기만 정한다)
                     hq, entry = frac * Ek / ho[k], ho[k]

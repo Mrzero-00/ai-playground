@@ -57,10 +57,11 @@ def spot_pack(sym, rule="1h"):
     return intraday_pack(add_atr(d), m)
 
 
-def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_atr=None, start=START, spot_t=None, short_t=None, short_px=None, short_fund=None):
+def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_atr=None, start=START, spot_t=None, short_t=None, short_px=None, short_fund=None, force=None, band=None, incr=False):
     """sl 진입가 +sl 에 손절 · tp 진입가 −tp 에 익절 · trail 가장 낮았던 값에서 +trail 되오르면 정리 · be 이익이 be 를 넘은 뒤에는 진입가에 정리(본전).
     trail_atr 추적 폭을 ATR(20일) × trail_atr 로(마지막 하루 판단 때 값). start 그날 새로 시작.
     short_px · short_fund 숏을 잡는 물건의 값 지수와 하루 펀딩(다른 코인 · 바스켓). 주면 장중 경로가 없어 손절 · 청산은 보지 않는다.
+    force 그날에도 목표 비중으로 되돌리는 날(참 · 거짓 배열) · band 현물 비중이 목표에서 이만큼 벗어나면 되돌림 · incr 바뀐 날에도 바뀐 만큼만 거래(벌어진 것은 두기).
     spot_t · short_t 날마다의 현물 · 숏 목표 비중(일봉 색인과 같은 길이). 없으면 지금 봇(현물 e, 하락장이면 숏 1 − e).
     청산 기준 (나)에서는 손절 · 추적 · 본전 주문도 그날 현물 고가를 넘는 선물 체결가(순간 급등)로는 발동하지 않는다고 본다(2회차에서 고침).
     같은 1시간봉에서는 정리(손절 쪽)를 먼저 본다. 추적 · 본전의 기준 저가는 그 봉을 본 뒤에 고친다."""
@@ -77,11 +78,32 @@ def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_
         E = cash + sq * S[i] + hq * (entry - F[i])
         es = e[i] if spot_t is None else spot_t[i]
         want = ((1 - e[i]) if g[i] < 0 else 0.0) if short_t is None else short_t[i]
-        if es != e_last or want != m_last or (hq == 0 and want > 0):
+        base = es != e_last or want != m_last or (hq == 0 and want > 0)
+        forced = (force is not None and force[i]) or (band is not None and E > 0 and abs(sq * S[i] / E - es) > band)
+        if forced and not base:  # 신호는 그대로인데 비중만 되돌리는 날: 현물은 목표로, 숏은 차이만큼만
             diff = es * E - sq * S[i]
             if abs(diff) > 1e-12:
                 cash -= diff + sc * abs(diff)
                 sq = es * E / S[i]
+            N, cur = want * E, hq * F[i]
+            if hq > 0 and N > cur + 1e-12:
+                add = (N - cur) / F[i]
+                entry = (entry * hq + F[i] * add) / (hq + add)
+                hq += add
+                cash -= fc * (N - cur)
+            elif hq > 0 and 0 < N < cur - 1e-12:
+                part = (cur - N) / cur
+                cash += part * hq * (entry - F[i]) - fc * (cur - N)
+                hq *= 1 - part
+        if base:
+            if incr:
+                tv = sq * S[i] + (es - e_last) * E if es > e_last else (sq * S[i] * es / e_last if e_last > 0 else 0.0)
+            else:
+                tv = es * E
+            diff = tv - sq * S[i]
+            if abs(diff) > 1e-12:
+                cash -= diff + sc * abs(diff)
+                sq = tv / S[i]
             N, cur = want * E, hq * F[i]
             if N == 0:
                 if hq > 0:

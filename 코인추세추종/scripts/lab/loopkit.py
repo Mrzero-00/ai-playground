@@ -32,6 +32,7 @@ def load():
 def intraday_pack(d, m):
     """일봉 표 d 에 장중 봉 m(open · high · low, 시각 색인)을 붙인 꾸러미."""
     days = m.index.normalize()
+    d.attrs["mod"] = np.asarray(m.index.hour * 60 + m.index.minute)  # 장중 봉마다 하루 안의 분(upd 에 쓴다)
     return (d, m.open.tolist(), m.high.tolist(), m.low.tolist(), np.searchsorted(days, d.index, "left"), np.searchsorted(days, d.index, "right"))
 
 
@@ -57,10 +58,11 @@ def spot_pack(sym, rule="1h"):
     return intraday_pack(add_atr(d), m)
 
 
-def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_atr=None, start=START, spot_t=None, short_t=None, short_px=None, short_fund=None, force=None, band=None, incr=False):
+def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_atr=None, start=START, spot_t=None, short_t=None, short_px=None, short_fund=None, force=None, band=None, incr=False, upd=None, poll=False):
     """sl 진입가 +sl 에 손절 · tp 진입가 −tp 에 익절 · trail 가장 낮았던 값에서 +trail 되오르면 정리 · be 이익이 be 를 넘은 뒤에는 진입가에 정리(본전).
     trail_atr 추적 폭을 ATR(20일) × trail_atr 로(마지막 하루 판단 때 값). start 그날 새로 시작.
     short_px · short_fund 숏을 잡는 물건의 값 지수와 하루 펀딩(다른 코인 · 바스켓). 주면 장중 경로가 없어 손절 · 청산은 보지 않는다.
+    upd 추적 손절의 저가 기준을 고치는 시각(하루 안의 분, 예 (0, 240, 480, 720)). 없으면 봉마다. poll 이면 걸어 둔 주문 없이 그 시각의 값으로만 되오름을 본다. 꾸러미에 분 정보가 있어야 한다(intraday_pack).
     force 그날에도 목표 비중으로 되돌리는 날(참 · 거짓 배열) · band 현물 비중이 목표에서 이만큼 벗어나면 되돌림 · incr 바뀐 날에도 바뀐 만큼만 거래(벌어진 것은 두기).
     spot_t · short_t 날마다의 현물 · 숏 목표 비중(일봉 색인과 같은 길이). 없으면 지금 봇(현물 e, 하락장이면 숏 1 − e).
     청산 기준 (나)에서는 손절 · 추적 · 본전 주문도 그날 현물 고가를 넘는 선물 체결가(순간 급등)로는 발동하지 않는다고 본다(2회차에서 고침).
@@ -69,6 +71,7 @@ def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_
     F, S, e, g, fund, shi = (d[k].to_numpy() for k in ("close", "s_close", "ens", "g", "fund", "s_high"))
     atr = d["atr"].to_numpy() if trail_atr else None
     intraday = short_px is None
+    slots = np.searchsorted(np.asarray(upd), d.attrs["mod"], "right").tolist() if upd is not None else None
     if short_px is not None:
         F, fund = np.asarray(short_px, float), np.asarray(short_fund, float)
     i0 = int(np.searchsorted(d.index, pd.Timestamp(start))) - 1
@@ -124,11 +127,20 @@ def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_
             e_last, m_last = es, want
         j = i + 1
         if hq > 0 and intraday:
+            last_slot = None
             for k in range(lo[j], hi[j]):
                 stop, why = None, None
+                if slots is not None and slots[k] != last_slot:  # 저가 기준을 고치는 시각(그 분의 시가로 본다)
+                    last_slot = slots[k]
+                    if poll and trail and ho[k] >= lowm * (1 + trail):
+                        cash += hq * (entry - ho[k]) - fc * hq * ho[k]
+                        cnt["추적"] += 1
+                        hq, m_last = 0.0, 0.0
+                        break
+                    lowm = min(lowm, ho[k])
                 if sl:
                     stop, why = entry * (1 + sl), "손절"
-                if trail and (stop is None or lowm * (1 + trail) < stop):
+                if trail and not poll and (stop is None or lowm * (1 + trail) < stop):
                     stop, why = lowm * (1 + trail), "추적"
                 if trail_atr and atr[i] > 0 and (stop is None or lowm + trail_atr * atr[i] < stop):
                     stop, why = lowm + trail_atr * atr[i], "추적"
@@ -149,7 +161,8 @@ def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_
                         liqs.append(str(d.index[j].date()))
                     hq, m_last = 0.0, 0.0
                     break
-                lowm = min(lowm, hl[k])
+                if slots is None:
+                    lowm = min(lowm, hl[k])
         if hq > 0:
             cash += hq * F[j] * fund[j]
             cnt["숏인날"] += 1

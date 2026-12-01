@@ -58,12 +58,13 @@ def spot_pack(sym, rule="1h"):
     return intraday_pack(add_atr(d), m)
 
 
-def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_atr=None, start=START, spot_t=None, short_t=None, short_px=None, short_fund=None, force=None, band=None, incr=False, upd=None, poll=False, entry_ok=None, lot=None):
+def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_atr=None, start=START, spot_t=None, short_t=None, short_px=None, short_fund=None, force=None, band=None, incr=False, upd=None, poll=False, entry_ok=None, lot=None, reenter=None):
     """sl 진입가 +sl 에 손절 · tp 진입가 −tp 에 익절 · trail 가장 낮았던 값에서 +trail 되오르면 정리 · be 이익이 be 를 넘은 뒤에는 진입가에 정리(본전).
     trail_atr 추적 폭을 ATR(20일) × trail_atr 로(마지막 하루 판단 때 값). start 그날 새로 시작.
     short_px · short_fund 숏을 잡는 물건의 값 지수와 하루 펀딩(다른 코인 · 바스켓). 주면 장중 경로가 없어 손절 · 청산은 보지 않는다.
     upd 추적 손절의 저가 기준을 고치는 시각(하루 안의 분, 예 (0, 240, 480, 720)). 없으면 봉마다. poll 이면 걸어 둔 주문 없이 그 시각의 값으로만 되오름을 본다. 꾸러미에 분 정보가 있어야 한다(intraday_pack).
     lot 실전의 주문 단위: (몫의 처음 USDT, 선물 수량 단위, 선물 최소 수량, 선물 최소 명목, 현물 최소 명목, 숏 여유 BUF). 숏 수량을 단위로 내리고 최소에 못 미치면 잡지 않는다(live_binance.rebalance 와 같은 셈).
+    reenter 손절 · 추적으로 갚은 뒤 다시 잡는 시각(하루 안의 분). 주면 다음 하루 판단을 기다리지 않고 그 시각의 값에 다시 잡는다(신호가 그대로일 때). 꾸러미에 분 정보가 있어야 한다.
     entry_ok 숏이 없을 때 새로 잡아도 되는 날(참 · 거짓 배열). 든 숏에는 영향이 없다.
     force 그날에도 목표 비중으로 되돌리는 날(참 · 거짓 배열) · band 현물 비중이 목표에서 이만큼 벗어나면 되돌림 · incr 바뀐 날에도 바뀐 만큼만 거래(벌어진 것은 두기).
     spot_t · short_t 날마다의 현물 · 숏 목표 비중(일봉 색인과 같은 길이). 없으면 지금 봇(현물 e, 하락장이면 숏 1 − e).
@@ -79,7 +80,8 @@ def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_
     i0 = int(np.searchsorted(d.index, pd.Timestamp(start))) - 1
     cash, sq, hq, entry, lowm, e_last, m_last = 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
     eq, cnt, liqs = [1.0], dict(익절=0, 손절=0, 추적=0, 본전=0, 신호정리=0, 청산=0, 숏인날=0, 숏목표날=0, 크기비합=0.0), []
-    lot_block = False
+    lot_block, hold_off = False, False
+    mods = d.attrs["mod"].tolist() if reenter is not None else None
     for i in range(i0, len(d) - 1):
         E = cash + sq * S[i] + hq * (entry - F[i])
         es = e[i] if spot_t is None else spot_t[i]
@@ -88,8 +90,8 @@ def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_
             want = 0.0
         changed = es != e_last or want != m_last
         if changed:
-            lot_block = False
-        base = changed or (hq == 0 and want > 0 and not lot_block)
+            lot_block, hold_off = False, False
+        base = changed or (hq == 0 and want > 0 and not lot_block and not hold_off)
         forced = (force is not None and force[i]) or (band is not None and E > 0 and abs(sq * S[i] / E - es) > band)
         if forced and not base:  # 신호는 그대로인데 비중만 되돌리는 날: 현물은 목표로, 숏은 차이만큼만
             diff = es * E - sq * S[i]
@@ -141,9 +143,17 @@ def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_
                 lot_block = True  # 못 잡았다: 신호가 바뀔 때까지 다시 시도하지 않는다
             e_last, m_last = es, want
         j = i + 1
-        if hq > 0 and intraday:
+        if (hq > 0 or hold_off) and intraday:
             last_slot = None
             for k in range(lo[j], hi[j]):
+                if hq == 0:  # 갚은 뒤 다시 잡을 시각을 기다린다
+                    if hold_off and want > 0 and (mods[k - 1] if k > lo[j] else -1) < reenter <= mods[k]:
+                        En = cash + sq * S[i]
+                        hq, entry, lowm = want * En / ho[k], ho[k], ho[k]
+                        cash -= fc * want * En
+                        hold_off = False
+                    else:
+                        continue
                 stop, why = None, None
                 if slots is not None and slots[k] != last_slot:  # 저가 기준을 고치는 시각(그 분의 시가로 본다)
                     last_slot = slots[k]
@@ -174,8 +184,12 @@ def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_
                     cnt[why] += 1
                     if why == "청산":
                         liqs.append(str(d.index[j].date()))
-                    hq, m_last = 0.0, 0.0
-                    break
+                    hq = 0.0
+                    if reenter is None:
+                        m_last = 0.0
+                        break
+                    hold_off = True
+                    continue
                 if slots is None:
                     lowm = min(lowm, hl[k])
         if want > 0:

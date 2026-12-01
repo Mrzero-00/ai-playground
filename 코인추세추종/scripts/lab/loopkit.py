@@ -57,15 +57,19 @@ def spot_pack(sym, rule="1h"):
     return intraday_pack(add_atr(d), m)
 
 
-def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_atr=None, start=START, spot_t=None, short_t=None):
+def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_atr=None, start=START, spot_t=None, short_t=None, short_px=None, short_fund=None):
     """sl 진입가 +sl 에 손절 · tp 진입가 −tp 에 익절 · trail 가장 낮았던 값에서 +trail 되오르면 정리 · be 이익이 be 를 넘은 뒤에는 진입가에 정리(본전).
     trail_atr 추적 폭을 ATR(20일) × trail_atr 로(마지막 하루 판단 때 값). start 그날 새로 시작.
+    short_px · short_fund 숏을 잡는 물건의 값 지수와 하루 펀딩(다른 코인 · 바스켓). 주면 장중 경로가 없어 손절 · 청산은 보지 않는다.
     spot_t · short_t 날마다의 현물 · 숏 목표 비중(일봉 색인과 같은 길이). 없으면 지금 봇(현물 e, 하락장이면 숏 1 − e).
     청산 기준 (나)에서는 손절 · 추적 · 본전 주문도 그날 현물 고가를 넘는 선물 체결가(순간 급등)로는 발동하지 않는다고 본다(2회차에서 고침).
     같은 1시간봉에서는 정리(손절 쪽)를 먼저 본다. 추적 · 본전의 기준 저가는 그 봉을 본 뒤에 고친다."""
     d, ho, hh, hl, lo, hi = pack
     F, S, e, g, fund, shi = (d[k].to_numpy() for k in ("close", "s_close", "ens", "g", "fund", "s_high"))
     atr = d["atr"].to_numpy() if trail_atr else None
+    intraday = short_px is None
+    if short_px is not None:
+        F, fund = np.asarray(short_px, float), np.asarray(short_fund, float)
     i0 = int(np.searchsorted(d.index, pd.Timestamp(start))) - 1
     cash, sq, hq, entry, lowm, e_last, m_last = 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
     eq, cnt, liqs = [1.0], dict(익절=0, 손절=0, 추적=0, 본전=0, 신호정리=0, 청산=0, 숏인날=0), []
@@ -97,7 +101,7 @@ def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_
                 lowm = min(lowm, F[i])
             e_last, m_last = es, want
         j = i + 1
-        if hq > 0:
+        if hq > 0 and intraday:
             for k in range(lo[j], hi[j]):
                 stop, why = None, None
                 if sl:

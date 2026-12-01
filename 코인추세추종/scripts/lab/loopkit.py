@@ -6,19 +6,64 @@
 import numpy as np
 import pandas as pd
 
+import common as C
 import short_tp as T
+from indicators import sma
+from regime3 import hyst, ztrail
 
 START, END, COSTS, LIQ = T.START, T.END, T.COSTS, T.LIQ
 SPANS = {"전체": (START, END), "찾는 기간": (START, "2023-12-31"), "확인 기간": ("2024-01-01", END)}
-load = T.load
 
 
-def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None):
+def add_atr(d, n=20):
+    pc = d.close.shift()
+    d["atr"] = np.maximum(d.high - d.low, np.maximum((d.high - pc).abs(), (d.low - pc).abs())).rolling(n).mean()
+    return d
+
+
+def load():
+    """BTC · ETH 꾸러미(무기한 일봉 · 1시간봉 · 실제 펀딩) + ATR(20일)."""
+    P = T.load()
+    for pack in P.values():
+        add_atr(pack[0])
+    return P
+
+
+def intraday_pack(d, m):
+    """일봉 표 d 에 장중 봉 m(open · high · low, 시각 색인)을 붙인 꾸러미."""
+    days = m.index.normalize()
+    return (d, m.open.tolist(), m.high.tolist(), m.low.tolist(), np.searchsorted(days, d.index, "left"), np.searchsorted(days, d.index, "right"))
+
+
+def spot1m(sym):
+    m = pd.read_csv(C.ML / f"spot1m_{sym}.csv", parse_dates=["time"], index_col="time")[["open", "high", "low"]].astype(float)
+    m = m[~m.index.duplicated()].sort_index()
+    return m[m.index < pd.Timestamp(END) + pd.Timedelta(days=1)]
+
+
+def spot_pack(sym, rule="1h"):
+    """현물만으로 만든 꾸러미(알트용 어림): 현물 일봉이 선물을 대신하고 펀딩은 0. 장중 봉은 현물 1분봉을 rule 로 묶는다(2022-01 부터)."""
+    sp = pd.read_csv(C.ML / f"spot_{sym}.csv", parse_dates=["date"], index_col="date")[["open", "high", "low", "close"]].astype(float)
+    sp = sp[sp.index <= END]
+    d = sp.copy()
+    d["s_close"], d["s_high"], d["fund"] = sp.close, sp.high, 0.0
+    d["ens"] = sum((sp.close > sma(sp.close, n)).astype(float) for n in (20, 50, 100, 200)) / 4
+    d["g"] = hyst(ztrail(sp.close, 30))
+    m = spot1m(sym)
+    if rule:
+        m = m.resample(rule).agg({"open": "first", "high": "max", "low": "min"}).dropna()
+    return intraday_pack(add_atr(d), m)
+
+
+def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None, trail_atr=None, start=START):
     """sl 진입가 +sl 에 손절 · tp 진입가 −tp 에 익절 · trail 가장 낮았던 값에서 +trail 되오르면 정리 · be 이익이 be 를 넘은 뒤에는 진입가에 정리(본전).
+    trail_atr 추적 폭을 ATR(20일) × trail_atr 로(마지막 하루 판단 때 값). start 그날 새로 시작.
+    청산 기준 (나)에서는 손절 · 추적 · 본전 주문도 그날 현물 고가를 넘는 선물 체결가(순간 급등)로는 발동하지 않는다고 본다(2회차에서 고침).
     같은 1시간봉에서는 정리(손절 쪽)를 먼저 본다. 추적 · 본전의 기준 저가는 그 봉을 본 뒤에 고친다."""
     d, ho, hh, hl, lo, hi = pack
     F, S, e, g, fund, shi = (d[k].to_numpy() for k in ("close", "s_close", "ens", "g", "fund", "s_high"))
-    i0 = int(np.searchsorted(d.index, pd.Timestamp(START))) - 1
+    atr = d["atr"].to_numpy() if trail_atr else None
+    i0 = int(np.searchsorted(d.index, pd.Timestamp(start))) - 1
     cash, sq, hq, entry, lowm, e_last, m_last = 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
     eq, cnt, liqs = [1.0], dict(익절=0, 손절=0, 추적=0, 본전=0, 신호정리=0, 청산=0, 숏인날=0), []
     for i in range(i0, len(d) - 1):
@@ -55,11 +100,14 @@ def sim(pack, fc, sc, basis="나", sl=None, tp=None, trail=None, be=None):
                     stop, why = entry * (1 + sl), "손절"
                 if trail and (stop is None or lowm * (1 + trail) < stop):
                     stop, why = lowm * (1 + trail), "추적"
+                if trail_atr and atr[i] > 0 and (stop is None or lowm + trail_atr * atr[i] < stop):
+                    stop, why = lowm + trail_atr * atr[i], "추적"
                 if be and lowm <= entry * (1 - be) and (stop is None or entry < stop):
                     stop, why = entry, "본전"
                 px = None
-                if stop is not None and hh[k] >= stop:
-                    px = max(ho[k], stop)
+                top = hh[k] if basis == "가" else min(hh[k], shi[j])  # (나): 정리 주문도 마크 가격(그날 현물 고가 안)으로 발동한다고 본다
+                if stop is not None and top >= stop:
+                    px = max(min(ho[k], top), stop)
                 elif hh[k] >= entry * LIQ and (basis == "가" or shi[j] >= entry * LIQ):
                     px, why = entry * LIQ, "청산"
                 elif tp and hl[k] <= entry * (1 - tp):

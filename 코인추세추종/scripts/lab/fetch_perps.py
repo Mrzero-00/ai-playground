@@ -1,9 +1,12 @@
-"""바이낸스 USDⓈ-M 무기한을 넓게 받는다(LOOP.md 40회차 — 펀딩 줄 세우기의 코인 넓히기).
+"""바이낸스 USDⓈ-M 무기한을 넓게 받는다(LOOP.md 40회차 — 코인 넓히기, 48회차 — 새로 상장된 코인).
   data/ml/perp_<코인>.csv      일봉(fetch_ml.py 와 같은 열)
   data/ml/funding_<코인>.csv   펀딩비(8시간)
-  data/ml/perps_universe.json  고른 종목과 상장일 · 상태
-고르는 규칙(결과를 보기 전에 고정): 거래소 종목 목록에서 USDT 무기한이고 상장일이 2021-06-30 이전인 것 전부(지수 상품 BTCDOM · DEFI 는 뺀다). 이미 받은 것은 건너뛴다.
-공개 시세 API 만 쓴다(키 없음). 사용법: python3 scripts/lab/fetch_perps.py
+  data/ml/perps_universe.json            상장일 2021-06-30 까지(40회차)
+  data/ml/perps_universe_<이름>.json     다른 상장일 구간(아래 인자)
+고르는 규칙(결과를 보기 전에 고정): 거래소 종목 목록에서 USDT 무기한이고 상장일이 정한 구간 안인 것 전부(지수 상품 BTCDOM · DEFI 는 뺀다). 이미 받은 것은 건너뛴다.
+공개 시세 API 만 쓴다(키 없음).
+사용법: python3 scripts/lab/fetch_perps.py                         (상장일 ~ 2021-06-30)
+        python3 scripts/lab/fetch_perps.py 2021-07-01 2026-08-31 new   (상장일 구간과 이름)
 """
 import csv
 import json
@@ -16,7 +19,6 @@ from pathlib import Path
 
 OUT = Path(__file__).resolve().parents[2] / "data" / "ml"
 BASE = "https://fapi.binance.com"
-CUT = "2021-06-30"
 SKIP = ("BTCDOM", "DEFI")
 COLS = ["date", "open", "high", "low", "close", "volume", "quote_volume", "taker_buy_quote"]
 
@@ -79,16 +81,17 @@ def save(name, header, rows):
 
 
 def main():
+    lo, hi, tag = (sys.argv[1], sys.argv[2], sys.argv[3]) if len(sys.argv) >= 4 else ("2019-01-01", "2021-06-30", "")
     info = get(f"{BASE}/fapi/v1/exchangeInfo")
     uni = {}
     for s in info["symbols"]:
         if s.get("contractType") != "PERPETUAL" or s.get("quoteAsset") != "USDT" or not s["symbol"].endswith("USDT"):
             continue
         coin = s["symbol"][:-4]
-        if coin in SKIP or day(s["onboardDate"]) > CUT:
+        if coin in SKIP or not (lo <= day(s["onboardDate"]) <= hi):
             continue
-        uni[coin] = dict(symbol=s["symbol"], 상장=day(s["onboardDate"]), 상태=s.get("status"))
-    (OUT / "perps_universe.json").write_text(json.dumps(uni, ensure_ascii=False, indent=1))
+        uni[coin] = dict(symbol=s["symbol"], 상장=day(s["onboardDate"]), 상태=s.get("status"), 종류=s.get("underlyingType"), 갈래=s.get("underlyingSubType"))
+    (OUT / (f"perps_universe_{tag}.json" if tag else "perps_universe.json")).write_text(json.dumps(uni, ensure_ascii=False, indent=1))
     print(f"고른 종목 {len(uni)}개", flush=True)
     for i, (coin, u) in enumerate(sorted(uni.items())):
         if (OUT / f"perp_{coin}.csv").exists() and (OUT / f"funding_{coin}.csv").exists():

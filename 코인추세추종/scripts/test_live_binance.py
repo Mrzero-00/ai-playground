@@ -199,6 +199,7 @@ class Bot:
         lb.STOP = d / "STOP"
         lb.CFG["BINANCE_API_KEY"] = lb.CFG["BINANCE_SECRET_KEY"] = "dummy"
         lb.LIVE, lb.KEYS, lb.BUDGET, lb.HALT_DD = True, True, float(budget), 0.5
+        lb.BTC_FILTER = False  # 주문 · 이체 경로 시험은 거르개 없이 본다. 거르개 시험은 켜고 돈다
         lb.pub, lb.private = self.ex.pub, self.ex
         lb.signals = self.signals
         lb.RULES.clear()
@@ -576,6 +577,66 @@ def test_small_short_increase_sends_no_margin():
     st = b.run()
     b.matches()
     assert b.ex.count("fut", "ETH", "SELL") == 1 and len(b.ex.xfers) == x
+
+
+def test_btc_filter_presses_eth_weight_to_btc_ensemble():
+    b = Bot()
+    lb.BTC_FILTER = True
+    b.w, b.g = {"BTC": 0.5, "ETH": 1.0}, {"BTC": 1, "ETH": 1}
+    st = b.run()
+    assert st["sleeves"]["BTC"]["w"] == 0.5 and st["sleeves"]["ETH"]["w"] == 0.5 and st["sleeves"]["ETH"]["signal"]["own"] == 1.0
+    b.matches()
+    assert 0.48 < b.ex.spot["ETH"] * b.ex.px["ETH"] / b.worth()["ETH"] < 0.52 and b.ex.count("fut") == 0
+    b.w = {"BTC": 1.0, "ETH": 1.0}  # BTC 가 받쳐 주면 ETH 는 제 앙상블대로
+    st = b.run()
+    assert st["sleeves"]["ETH"]["w"] == 1.0 and b.ex.count("spot", "ETH", "BUY") == 2
+    b.w = {"BTC": 0.25, "ETH": 1.0}  # ETH 신호는 그대로인데 BTC 가 꺾이면 ETH 를 덜어 낸다
+    st = b.run()
+    assert st["sleeves"]["ETH"]["w"] == 0.25 and b.ex.count("spot", "ETH", "SELL") == 1
+    b.matches()
+
+
+def test_btc_filter_leaves_eth_alone_when_btc_is_stronger():
+    b = Bot()
+    lb.BTC_FILTER = True
+    b.w, b.g = {"BTC": 1.0, "ETH": 0.25}, {"BTC": 1, "ETH": 0}
+    st = b.run()
+    assert st["sleeves"]["BTC"]["w"] == 1.0 and st["sleeves"]["ETH"]["w"] == 0.25
+    b.matches()
+
+
+def test_btc_filter_in_bear_shorts_the_pressed_part():
+    b = Bot()
+    lb.BTC_FILTER = True
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.5}, {"BTC": -1, "ETH": -1}
+    st = b.run()
+    assert st["sleeves"]["ETH"]["w"] == 0.0 and st["sleeves"]["ETH"]["bear"] is True
+    assert b.ex.count("spot", "ETH") == 0 and b.ex.count("fut", "ETH", "SELL") == 1  # 현물은 사지 않고 몫 전부가 숏
+    b.matches()
+
+
+def test_btc_filter_without_btc_signal_skips_eth_until_it_is_back():
+    b = Bot()
+    lb.BTC_FILTER = True
+    b.w, b.g = {"BTC": 1.0, "ETH": 1.0}, {"BTC": 1, "ETH": 1}
+    b.broken = {"BTC"}
+    st = b.run()
+    assert st["last_run"] is None and not b.ex.posts  # BTC 신호가 없으면 ETH 도 거르지 않은 비중으로 사지 않는다
+    b.broken = set()
+    st = b.run(days=0, hours=4)
+    assert st["last_run"] == "2026-12-02" and b.ex.count("spot", "BTC") == 1 and b.ex.count("spot", "ETH") == 1
+    b.matches()
+
+
+def test_btc_filter_off_keeps_each_coin_on_its_own_ensemble():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.5, "ETH": 1.0}, {"BTC": 1, "ETH": 1}
+    st = b.run()
+    assert st["sleeves"]["ETH"]["w"] == 1.0
+    lb.BTC_FILTER = True
+    assert lb.filtered("ETH", 1.0, 0.5) == 0.5 and lb.filtered("ETH", 0.25, 1.0) == 0.25 and lb.filtered("BTC", 1.0, 0.0) == 1.0
+    lb.BTC_FILTER = False
+    assert lb.filtered("ETH", 1.0, 0.5) == 1.0
 
 
 if __name__ == "__main__":

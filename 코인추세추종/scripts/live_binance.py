@@ -10,6 +10,10 @@ RESEARCH.md '현물 봇 + 하락장 선물 숏 조합' 의 B1 을 그대로 옮�
   - w 나 장이 바뀐 날에만 사고판다. 숏을 줄여야 하면(또는 현물을 살 돈이 숏 증거금에 묶여 있으면) 숏을 다 갚고
     증거금을 현물 지갑으로 되돌린 뒤 새 몫으로 다시 잡는다 — 격리 마진의 부분 정산을 짐작하지 않으려고.
   - 업비트 봇의 4시간 매수·터틀 손절은 넣지 않았다. 백테스트 B1 에 없던 규칙이다.
+  - BTC 추세 거르개(2026-12-02 사용자 결정 — 모의를 거치지 않고 실전에 바로): BTC 가 아닌 코인(ETH)의 현물 비중을
+    min(제 앙상블, BTC 앙상블)로 누른다. BTC 가 받쳐 주지 않는 ETH 의 오름은 덜 든다. 숏은 눌린 비중 기준으로 (1 − w).
+    BTC 신호를 읽지 못한 날에는 ETH 도 그날 몫을 하지 않는다(다음 실행이 다시 한다). 근거와 한계는 LOOP.md 103 · 104 · 112 ·
+    118 · 119 · 121 · 122회차 — 수익을 더하는 것이 아니라 변동성 · 낙폭을 줄이는 덧붙임이다. .env 의 BINANCE_BTC_FILTER=0 으로 끈다.
 
 안전장치 (업비트 봇과 같은 원칙)
   - .env 에 BINANCE_LIVE=1 이 없으면 주문을 보내지 않고 지금 호가로 체결을 흉내 낸다(드라이런, 장부는 live_binance/dry).
@@ -29,6 +33,7 @@ RESEARCH.md '현물 봇 + 하락장 선물 숏 조합' 의 B1 을 그대로 옮�
   BINANCE_BUDGET=150     # 처음 시작할 때 봇에 맡기는 USDT. 장부가 생긴 뒤로는 --deposit / --withdraw 로만 바꾼다
   BINANCE_LIVE=0         # 1 이어야 실제 주문
   BINANCE_HALT_DD=0.50
+  BINANCE_BTC_FILTER=1   # BTC 추세 거르개(기본 켬). 0 이면 끈다
 
 사용법
   python3 scripts/live_binance.py --check            # 키 권한 · 잔고 · 선물 설정 확인 (주문·이체 없음)
@@ -59,7 +64,7 @@ EQUITY_COLS = ["날짜", "모드", "코인", "현물비중", "장", "숏수량",
 
 
 def env():
-    cfg = {"BINANCE_LIVE": "0", "BINANCE_HALT_DD": "0.50"}
+    cfg = {"BINANCE_LIVE": "0", "BINANCE_HALT_DD": "0.50", "BINANCE_BTC_FILTER": "1"}
     path = ROOT / ".env"
     if path.exists():
         for line in path.read_text().splitlines():
@@ -74,6 +79,7 @@ LIVE = CFG["BINANCE_LIVE"] == "1"
 KEYS = bool(CFG.get("BINANCE_API_KEY") and CFG.get("BINANCE_SECRET_KEY"))
 BUDGET = float(CFG.get("BINANCE_BUDGET") or (0 if LIVE else 1000))  # 드라이런은 예산이 없으면 1000 USDT 로 흉내 낸다
 HALT_DD = float(CFG["BINANCE_HALT_DD"])
+BTC_FILTER = CFG["BINANCE_BTC_FILTER"] != "0"  # BTC 추세 거르개: ETH 현물 비중 = min(ETH 앙상블, BTC 앙상블)
 STOP = BASE / "STOP"
 
 
@@ -211,6 +217,11 @@ def signals(coin):
     if len(sp) < max(SMAS) or len(fp) < 4 * Z_DAYS:
         raise RuntimeError(f"{coin} 일봉이 모자란다 (현물 {len(sp)} · 선물 {len(fp)})")
     return signal(sp), regime(fp), sp[-1], fp[-1]
+
+
+def filtered(coin, own, btc):
+    """BTC 추세 거르개를 지난 현물 비중. own 그 코인의 앙상블, btc BTC 의 앙상블. BTC 자신과 거르개를 끈 때는 그대로."""
+    return min(own, btc) if BTC_FILTER and coin != "BTC" else own
 
 
 def spot_book(coin):
@@ -681,6 +692,13 @@ def run():
     halt = total < st["peak"] * (1 - HALT_DD)
     if halt:
         print(f"평가액 {total:,.2f} 이 최고점 {st['peak']:,.2f} 대비 {HALT_DD * 100:.0f}% 넘게 하락 → 숏을 갚고 현물을 팔고 정지")
+    seen = {}  # 오늘 읽은 신호 — 거르개가 BTC 의 앙상블을 두 번 읽지 않게
+
+    def sig(c):
+        if c not in seen:
+            seen[c] = signals(c)
+        return seen[c]
+
     for c in COINS:
         s = st["sleeves"][c]
         if c in failed:
@@ -689,14 +707,17 @@ def run():
             if halt:
                 rebalance(st, c, 0.0, False, "손실 한도")
             else:
-                w, g, _, _ = signals(c)
+                own, g, _, _ = sig(c)
+                # 거르개: BTC 신호를 못 읽으면 여기서 예외 → 이 코인은 오늘 몫을 하지 않고 다음 실행이 다시 한다
+                w = filtered(c, own, sig("BTC")[0]) if BTC_FILTER and c != "BTC" else own
+                pressed = f" (제 앙상블 {own:.2f} 을 BTC 추세 거르개가 누름)" if w != own else ""
                 bear = g < 0
-                s["signal"] = {"day": day, "w": w, "regime": g}
+                s["signal"] = {"day": day, "w": w, "regime": g, "own": own}
                 if (w, bear) != (s["w"], s["bear"]) or s.get("rebalance"):
-                    print(f"{c} 현물 비중 {s['w']}→{w:.2f}, 장 {REGIME_NAME[g]} → {'숏 (1 − w)' if bear else '숏 없음'}")
+                    print(f"{c} 현물 비중 {s['w']}→{w:.2f}{pressed}, 장 {REGIME_NAME[g]} → {'숏 (1 − w)' if bear else '숏 없음'}")
                     rebalance(st, c, w, bear, "신호" if (w, bear) != (s["w"], s["bear"]) else "비중 맞춤")
                 else:
-                    print(f"{c} 유지: 현물 비중 {w:.2f}, 장 {REGIME_NAME[g]}")
+                    print(f"{c} 유지: 현물 비중 {w:.2f}{pressed}, 장 {REGIME_NAME[g]}")
         except Exception:
             fail(c)
         save_state(st)
@@ -770,9 +791,12 @@ def status():
     """오늘 신호와 장부 — 주문 · 이체 없이 보기만 한다."""
     st = load_state() if STATE.exists() else None
     print(f"모드 {'실전' if LIVE else '드라이런'} · 키 {'있음' if KEYS else '없음'} · 손실 한도 {HALT_DD * 100:.0f}%" + (" · STOP 파일 있음" if STOP.exists() else ""))
+    print(f"BTC 추세 거르개 {'켬 — ETH 현물 비중 = min(ETH 앙상블, BTC 앙상블)' if BTC_FILTER else '끔'}")
+    raw = {c: signals(c) for c in COINS}
     for c in COINS:
-        w, g, sp, fp = signals(c)
-        line = f"{c}: 현물 종가 {sp:,.2f} · 비중 {w:.2f} | 선물 종가 {fp:,.2f} · {REGIME_NAME[g]} → 현물 {w * 100:.0f}%" + (f" + 숏 {(1 - w) * 100:.0f}%" if g < 0 else ", 숏 없음")
+        own, g, sp, fp = raw[c]
+        w = filtered(c, own, raw["BTC"][0])
+        line = f"{c}: 현물 종가 {sp:,.2f} · 비중 {w:.2f}" + (f"(제 앙상블 {own:.2f} 을 거르개가 누름)" if w != own else "") + f" | 선물 종가 {fp:,.2f} · {REGIME_NAME[g]} → 현물 {w * 100:.0f}%" + (f" + 숏 {(1 - w) * 100:.0f}%" if g < 0 else ", 숏 없음")
         if st:
             s = st["sleeves"][c]
             line += f" | 장부: 현금 {s['cash']:,.2f} · 코인 {s['qty']:.6f} · 증거금 {s['margin']:,.2f} · 숏 {s['short']}" + (" · 확인 안 된 주문 있음" if s.get("pending") else "")
@@ -781,7 +805,7 @@ def status():
 
 def check():
     st = load_state()
-    print(f"모드 {'실전(BINANCE_LIVE=1)' if LIVE else '드라이런'}, 넣은 돈 {st['budget']:,.2f} USDT, 손실 한도 {HALT_DD * 100:.0f}%")
+    print(f"모드 {'실전(BINANCE_LIVE=1)' if LIVE else '드라이런'}, 넣은 돈 {st['budget']:,.2f} USDT, 손실 한도 {HALT_DD * 100:.0f}%, BTC 추세 거르개 {'켬' if BTC_FILTER else '끔'}")
     if not KEYS:
         print(".env 에 BINANCE_API_KEY / BINANCE_SECRET_KEY 가 없다. 드라이런은 키 없이도 돈다.")
         return

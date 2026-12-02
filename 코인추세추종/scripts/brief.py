@@ -182,7 +182,7 @@ def brief_binance(new=False):
     if new and sig == mark.get("sig"):
         return
 
-    body, bits, plan = [], [], {}
+    body, bits, plan, own = [], [], {}, {}
     for c in LB.COINS:
         mine = [t for t in trades if t["코인"] == c]
         try:
@@ -191,13 +191,16 @@ def brief_binance(new=False):
         except Exception as e:
             body.append(f"{c}  신호 근거를 불러오지 못함: {str(e)[:100]}")
             continue
-        w, g, z = signal(sp), LB.regime(fp), LB.zs(fp)[-1]
+        own[c] = signal(sp)
+        w, g, z = LB.filtered(c, own[c], own.get("BTC", own[c])), LB.regime(fp), LB.zs(fp)[-1]  # 봇과 같은 BTC 추세 거르개를 지난 비중
         plan[c] = (w, g)
         s = st["sleeves"][c] if st else None
         head = " · ".join(("" if t["시각"][:10] == today else f"{mmdd(t['시각'])} ") + t["구분"] for t in mine) if mine else "주문 없음"
         body.append(f"{c}  {head}" + (" — 오늘 몫 아직 안 됨" if undone else ""))
         above = [n for n in SMAS if sp[-1] > sum(sp[-n:]) / n]
-        body.append(f"  현물 근거  {mmdd(sd[-1])} 종가 {sp[-1]:,.2f} — {where(above)} → 현물 비중 {w:.2f}")
+        note = (f" (제 앙상블 {own[c]:.2f} 을 BTC 추세 거르개가 누름)" if w != own[c] else
+                " (BTC 신호를 못 읽어 거르개 앞의 값)" if LB.BTC_FILTER and c != "BTC" and "BTC" not in own else "")
+        body.append(f"  현물 근거  {mmdd(sd[-1])} 종가 {sp[-1]:,.2f} — {where(above)} → 현물 비중 {w:.2f}{note}")
         exit_ = ("z 가 −0.5 위로 올라오면 하락장이 끝나 숏을 갚는다" if g < 0 else
                  "z 가 −1 이하로 내려가면 하락장 → 숏" + (", +0.5 아래로 오면 횡보장" if g > 0 else ""))
         body.append(f"  장 근거  선물 지난 30일 z {z:+.2f} → {LB.REGIME_NAME[g]} ({exit_})")

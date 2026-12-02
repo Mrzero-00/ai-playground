@@ -13,6 +13,7 @@ import json
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,7 +49,7 @@ def klines(symbol):
     rows, start = [], 0
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     while True:
-        batch = get(f"{BASE}/fapi/v1/klines?symbol={symbol}&interval=1d&startTime={start}&limit=1500")
+        batch = get(f"{BASE}/fapi/v1/klines?symbol={urllib.parse.quote(symbol)}&interval=1d&startTime={start}&limit=1500")
         if not batch:
             break
         rows += [[day(k[0]), k[1], k[2], k[3], k[4], k[5], k[7], k[10]] for k in batch if day(k[0]) < today]
@@ -62,7 +63,7 @@ def klines(symbol):
 def funding(symbol):
     rows, start = [], 1567296000000  # 2019-09-01
     while True:
-        batch = get(f"{BASE}/fapi/v1/fundingRate?symbol={symbol}&startTime={start}&limit=1000")
+        batch = get(f"{BASE}/fapi/v1/fundingRate?symbol={urllib.parse.quote(symbol)}&startTime={start}&limit=1000")
         if not batch:
             break
         rows += [[datetime.fromtimestamp(b["fundingTime"] / 1000, timezone.utc).isoformat(timespec="seconds"), b["fundingRate"]] for b in batch]

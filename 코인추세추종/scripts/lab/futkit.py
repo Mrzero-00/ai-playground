@@ -25,11 +25,12 @@ def target(d, L=1.0, S=1.0):
     return L * e - S * np.where(d.g.to_numpy() < 0, 1 - e, 0.0)
 
 
-def simf(pack, x, fc, basis="나", start=K.START, sl_long=None, sl_short=None, reopen=False, trail_long=None):
+def simf(pack, x, fc, basis="나", start=K.START, sl_long=None, sl_short=None, reopen=False, trail_long=None, fund_long=None, roll=None):
     """x 날마다의 목표 배수(일봉 색인과 같은 길이, 부호 있음). fc 선물 편도 비용.
     |x| ≤ 1 이면 1배 격리(증거금 = 포지션 금액), |x| > 1 이면 몫 전부가 증거금 — 진입가에서 1/배수 − MM 불리하면 청산.
     sl_long · sl_short 진입가에서 그만큼 불리하면 손절(다음 하루 판단 때 다시). 청산 · 손절 뒤에는 다음 판단 때 남은 돈으로 다시 잡는다.
     trail_long 롱 진입 뒤 가장 높았던 값에서 그만큼 내리면 손절(높은 값은 그 봉을 본 뒤에 고친다).
+    fund_long 롱일 때 펀딩 대신 쓰는 하루 보유 비용(분기물로 든다고 볼 때 — 그날 무기한 수익 − 분기물 수익). roll 그날 롱이면 갈아타는 비용 2 × fc 를 내는 날(참 · 거짓 배열).
     reopen 같은 방향으로 줄일 때 다 갚고 다시 잡는 것으로 수수료를 센다(실전 봇의 숏 · loopkit.sim 과 같은 셈 — 계산기 확인용).
     (평가액 곡선, 횟수, 청산 날짜)."""
     d, ho, hh, hl, lo, hi = pack
@@ -80,7 +81,9 @@ def simf(pack, x, fc, basis="나", start=K.START, sl_long=None, sl_short=None, r
                     break
         Ej = cash + q * (F[j] - entry)
         if q != 0:
-            f = q * F[j] * fund[j]  # 롱은 양수 펀딩을 내고 숏은 받는다
+            f = q * F[j] * (fund_long[j] if (fund_long is not None and q > 0) else fund[j])  # 롱은 양수 펀딩을 내고 숏은 받는다
+            if roll is not None and q > 0 and roll[j]:
+                f += 2 * fc * q * F[j]
             cash -= f
             cnt["펀딩"] += f / Ej if Ej > 0 else 0.0
             cnt["롱인날" if q > 0 else "숏인날"] += 1

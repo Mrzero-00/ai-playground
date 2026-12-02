@@ -22,6 +22,7 @@ def sim_sig(px, fd, sig, k, fc=FC, offset=0, side="둘", market=False):
     start = int(np.searchsorted(px.index, pd.Timestamp(K.START))) - 1
     out, idx = [], []
     for t in range(start, n_days - 1):
+        E0 = E  # 비용을 빼기 전 — 그날 수익에 다시 맞춘 비용이 들어가게(39 · 40회차 첫 실행은 비용이 빠져 있었다)
         if (t - offset) % 7 == 0:
             ok = np.where(np.isfinite(P_[t]) & (np.isfinite(sig[t]) if not market else True))[0]
             tgt = np.zeros(n)
@@ -40,7 +41,6 @@ def sim_sig(px, fd, sig, k, fc=FC, offset=0, side="둘", market=False):
         if liq.any():
             rr = rr.copy()
             rr[liq] = entry[liq] * 1.995 / P_[t][liq] - 1
-        E0 = E
         E += float((pos * (rr - ff)).sum())
         pos = pos * (1 + rr)
         pos[liq] = 0.0

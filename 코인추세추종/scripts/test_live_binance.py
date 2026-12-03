@@ -105,10 +105,14 @@ class Binance:
         if path == "/fapi/v1/income":
             return [r for r in self.income[coin] if r["time"] >= p["startTime"]]
         if path in ("/api/v3/order", "/fapi/v1/order") and method == "GET":
+            if "orderId" in p:  # 바이낸스 번호로 조회(손으로 낸 주문을 가릴 때)
+                return next(o for o in self.orders.values() if o["orderId"] == p["orderId"])
             if p["origClientOrderId"] not in self.orders:
                 raise lb.Rejected("Order does not exist.", 400, -2013)
             return self.orders[p["origClientOrderId"]]
         if path in ("/api/v3/myTrades", "/fapi/v1/userTrades"):
+            if "orderId" not in p:  # 그 심볼의 최근 선물 체결 전부
+                return [f for o in self.orders.values() if o["symbol"] == p["symbol"] and o["kind"] == "fut" for f in self.fills[o["orderId"]]]
             return self.fills[p["orderId"]]
         if path == "/sapi/v1/asset/transfer" and method == "GET":
             rows = [r for r in self.xfers if r["type"] == p["type"] and r["timestamp"] >= p["startTime"]]
@@ -136,7 +140,7 @@ class Binance:
         cid = p["newClientOrderId"]
         assert cid not in self.orders, "주문 번호를 다시 썼다"
         assert len(cid) <= 36
-        px, side = self.px[coin], p["side"]
+        px, side, pnl = self.px[coin], p["side"], 0.0
         if kind == "spot":
             if side == "BUY":
                 usdt = float(p["quoteOrderQty"])
@@ -170,17 +174,37 @@ class Binance:
             else:
                 assert p.get("reduceOnly") == "true", "숏을 갚는 주문은 reduceOnly"
                 assert qty <= -amt + 1e-12, "가진 숏보다 많이 갚는다"
-                self.W += qty * (entry - px) - fee
+                pnl = qty * (entry - px)
+                self.W += pnl - fee
                 left = round(amt + qty, 10)
                 self.pos[coin] = [left, entry if left else 0.0]
             fill = {"qty": str(qty), "commission": str(fee), "commissionAsset": "USDT"}
-        oid = 100 + len(self.orders)
-        self.orders[cid] = {"status": "FILLED", "executedQty": str(qty), "cummulativeQuoteQty": str(usdt), "cumQuote": str(usdt), "orderId": oid}
-        self.fills[oid] = [fill]
+        self._book(cid, kind, coin, side, qty, usdt, fill, pnl, ms)
+        oid = self.orders[cid]["orderId"]
         self.posts.append((kind, coin, side, p))
         if f == "timeout":
             raise RuntimeError("주문 응답 없음 (가정, 처리됨)")
         return {"orderId": oid}
+
+    def _book(self, cid, kind, coin, side, qty, usdt, fill, pnl, ms):
+        oid = 100 + len(self.orders)
+        fill.update(orderId=oid, side=side, quoteQty=str(usdt), realizedPnl=str(pnl), time=ms)
+        self.orders[cid] = {"status": "FILLED", "executedQty": str(qty), "cummulativeQuoteQty": str(usdt), "cumQuote": str(usdt), "orderId": oid,
+                            "clientOrderId": cid, "symbol": f"{coin}USDT", "kind": kind}
+        self.fills[oid] = [fill]
+
+    def by_hand(self, coin, side, qty):
+        """사용자가 앱에서 손으로 낸 선물 시장가 주문 — 봇의 번호(ct-)가 아니고 봇이 보낸 요청(posts)에도 없다."""
+        px, (amt, entry) = self.px[coin], self.pos[coin]
+        usdt, fee, pnl = qty * px, qty * px * 0.0005, 0.0
+        if side == "BUY":
+            pnl = qty * (entry - px)
+            left = round(amt + qty, 10)
+            self.pos[coin] = [left, entry if left else 0.0]
+        else:
+            self.pos[coin] = [amt - qty, (entry * -amt + usdt) / (-amt + qty)]
+        self.W += pnl - fee
+        self._book(f"web_{len(self.orders)}", "fut", coin, side, qty, usdt, {"qty": str(qty), "commission": str(fee), "commissionAsset": "USDT"}, pnl, int(Clock.t.timestamp() * 1000))
 
     def count(self, kind=None, coin=None, side=None):
         return sum((kind in (None, k)) and (coin in (None, c)) and (side in (None, s)) for k, c, s, _ in self.posts)
@@ -637,6 +661,80 @@ def test_btc_filter_off_keeps_each_coin_on_its_own_ensemble():
     assert lb.filtered("ETH", 1.0, 0.5) == 0.5 and lb.filtered("ETH", 0.25, 1.0) == 0.25 and lb.filtered("BTC", 1.0, 0.0) == 1.0
     lb.BTC_FILTER = False
     assert lb.filtered("ETH", 1.0, 0.5) == 1.0
+
+
+def manual_rows():
+    return [r for r in csv.DictReader(lb.TRADES.open()) if r["사유"] == "수동 정리"]
+
+
+def test_adopt_books_a_manual_close_and_the_nearest_run_shorts_again():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    b.run()
+    b.ex.px = {"BTC": 57_000.0, "ETH": 1_900.0}
+    for c in COINS:  # 사용자가 앱에서 두 숏을 손으로 다 갚았다
+        b.ex.by_hand(c, "BUY", -b.ex.pos[c][0])
+    st = b.run()  # 봇은 모른다: 신호가 그대로라 아무것도 하지 않고 어긋남만 적는다
+    assert sum("선물 포지션" in n for n in st["check"]["notes"]) == 2 and st["sleeves"]["ETH"]["short"] == 0.247
+    posts, xfers = len(b.ex.posts), len(b.ex.xfers)
+    lb.adopt(write=False)  # 보기만 — 장부는 그대로
+    assert b.st == st and not manual_rows()
+    lb.adopt()
+    st = b.st
+    assert len(b.ex.posts) == posts and len(b.ex.xfers) == xfers  # 주문 · 이체를 내지 않는다
+    assert st["sleeves"]["BTC"]["short"] == st["sleeves"]["ETH"]["short"] == 0 and st["last_run"] is None
+    assert st["sleeves"]["BTC"]["margin"] > 500 and st["sleeves"]["ETH"]["margin"] > 500  # 번 숏: 증거금에 실현 손익이 붙었다
+    b.matches()
+    rows = manual_rows()
+    assert len(rows) == 2 and all(r["번호"].startswith("manual-") and r["상태"] == "MANUAL" and r["구분"].startswith("숏 갚기") for r in rows)
+    st = b.run(days=0, hours=4)  # 가장 가까운 실행이 목표 비중에 다시 맞춘다: 하락장 그대로라 숏을 다시 잡는다
+    assert b.ex.count("fut", side="SELL") == 4 and b.ex.count("fut", side="BUY") == 0 and st["check"]["notes"] == [] and st["last_run"] == "2026-12-03"
+    b.matches()
+    lb.adopt()  # 맞으면 더 적지 않는다
+    assert len(manual_rows()) == 2 and b.st["last_run"] == "2026-12-03"
+    b.ex.by_hand("ETH", "BUY", -b.ex.pos["ETH"][0])  # 며칠 안에 또 손으로 갚아도 앞서 적은 체결은 다시 세지 않는다
+    lb.adopt()
+    assert len(manual_rows()) == 3 and b.st["sleeves"]["ETH"]["short"] == 0
+    b.matches()
+
+
+def test_adopt_books_a_partial_manual_close():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    b.run()
+    b.ex.px["ETH"] = 2_200.0  # 잃은 숏을 일부만 갚았다
+    b.ex.by_hand("ETH", "BUY", 0.1)
+    lb.adopt()
+    s = b.st["sleeves"]
+    assert abs(s["ETH"]["short"] - 0.147) < 1e-9 and s["ETH"]["entry"] == 2000.0 and s["BTC"]["short"] == 0.008 and len(manual_rows()) == 1
+    b.matches()
+    st = b.run(days=0, hours=4)
+    assert st["check"]["notes"] == [] and b.ex.count("fut", "ETH", "BUY") == 0  # 모자란 만큼만 다시 잡는다
+    b.matches()
+
+
+def test_adopt_leaves_the_ledger_alone_when_it_cannot_explain_the_gap():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    st = b.run()
+    b.ex.by_hand("ETH", "SELL", 0.05)  # 손으로 숏을 더 잡았다
+    b.ex.pos["BTC"][0] += 0.002  # 체결 내역 없이 포지션만 다르다(7일보다 오래된 체결 따위)
+    lb.adopt()
+    assert b.st["sleeves"] == st["sleeves"] and b.st["last_run"] == st["last_run"] and not manual_rows()
+    b.ex.by_hand("ETH", "BUY", 0.1)  # 손으로 잡은 것과 갚은 것이 섞였다
+    lb.adopt()
+    assert b.st["sleeves"] == st["sleeves"] and b.st["last_run"] == st["last_run"] and not manual_rows()
+    assert not b.ex.posts[2:] and len(b.ex.xfers) == 2
+
+
+def test_adopt_does_nothing_in_dry_run():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    st = b.run()
+    b.ex.by_hand("ETH", "BUY", 0.1)
+    lb.LIVE = False
+    lb.adopt()
+    assert b.st == st
 
 
 if __name__ == "__main__":

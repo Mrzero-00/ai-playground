@@ -218,6 +218,7 @@ class Bot:
         self.w = {"BTC": 0.0, "ETH": 0.0}
         self.g = {"BTC": 0, "ETH": 0}
         self.broken = set()
+        self.asked = []  # (코인, 지금 값으로 보았나) — 하루 판단은 마감 일봉, 장중 판단은 지금 값
         d = Path(tempfile.mkdtemp())
         lb.use(d)
         lb.STOP = d / "STOP"
@@ -231,7 +232,8 @@ class Bot:
         lb.datetime = Clock
         Clock.t = datetime(2026, 12, 1, 9, 7, tzinfo=KST)
 
-    def signals(self, c):
+    def signals(self, c, live=False):
+        self.asked.append((c, live))
         if c in self.broken:
             raise OSError("시세 조회 실패 (가정)")
         return self.w[c], self.g[c], 0.0, 0.0
@@ -497,13 +499,131 @@ def test_deposit_and_withdraw():
     assert abs(sum(b.worth().values()) - 800) < 10
 
 
-def test_already_ran_today_does_nothing():
+def reasons():
+    return [r["사유"] for r in csv.DictReader(lb.TRADES.open())]
+
+
+def test_later_runs_the_same_day_judge_again_with_the_price_now():
     b = Bot()
     b.w, b.g = {"BTC": 1.0, "ETH": 1.0}, {"BTC": 1, "ETH": 1}
+    st = b.run()  # 09:07 하루 판단: 마감 일봉으로
+    assert b.asked and all(not live for _, live in b.asked) and st["daily"] == "2026-12-02" and set(reasons()) == {"신호"}
+    b.asked.clear()
+    st = b.run(days=0, hours=3)  # 12:07 장중 판단: 지금 값으로 다시 보지만 그대로라 주문이 없다
+    assert len(b.ex.posts) == 2 and b.asked and all(live for _, live in b.asked) and st["sleeves"]["BTC"]["signal"]["live"]
+    b.w, b.g = {"BTC": 0.5, "ETH": 1.0}, {"BTC": -1, "ETH": 1}  # 장중에 BTC 가 꺾였다: 현물을 반 팔고 그만큼 숏
+    st = b.run(days=0, hours=4)
+    assert b.ex.count("spot", "BTC", "SELL") == 1 and b.ex.count("fut", "BTC", "SELL") == 1 and b.ex.count(coin="ETH") == 1
+    assert reasons()[-1] == "장중 신호" and st["check"]["notes"] == [] and st["sleeves"]["BTC"]["w"] == 0.5 and st["sleeves"]["BTC"]["bear"]
+    b.matches()
+    b.w, b.g = {"BTC": 1.0, "ETH": 1.0}, {"BTC": 1, "ETH": 1}  # 다음 실행에 되올랐다: 숏을 갚고 현물을 다시 채운다
+    st = b.run(days=0, hours=4)
+    assert b.ex.count("fut", "BTC", "BUY") == 1 and b.ex.pos["BTC"][0] == 0 and b.ex.count("spot", "BTC", "BUY") == 2 and b.ex.W < 0.02
+    b.matches()
+    b.asked.clear()
+    st = b.run()  # 다음 날의 첫 실행은 다시 마감 일봉으로
+    assert all(not live for _, live in b.asked) and st["daily"] == "2026-12-03" and len(b.ex.posts) == 6
+
+
+def test_intraday_regime_turn_closes_the_short_at_that_run():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
     b.run()
-    b.w = {"BTC": 0.0, "ETH": 0.0}
+    b.ex.px = {"BTC": 66_000.0, "ETH": 2_200.0}  # 장중에 10% 올라 하락장이 끝났다: 그 실행이 숏을 다 갚고 증거금을 현물 지갑으로 되돌린다
+    b.g = {"BTC": 0, "ETH": 0}
+    st = b.run(days=0, hours=3)
+    assert b.ex.pos["BTC"][0] == b.ex.pos["ETH"][0] == 0 and b.ex.count("fut", side="BUY") == 2 and b.ex.W < 0.02
+    assert st["check"]["notes"] == [] and all(not s["bear"] and s["short"] == 0 and s["margin"] < 0.02 for s in st["sleeves"].values())
+    assert 890 < sum(b.worth().values()) < 905  # 숏 974 USDT 어치가 10% 잃었다
+    b.matches()
+
+
+def test_intraday_spot_weight_rise_in_bear_closes_reopens_smaller_and_buys_spot():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    b.run()
+    b.w = {"BTC": 0.5, "ETH": 0.25}  # 장중에 이동평균 위로: 숏을 다 갚고 현물을 산 뒤 줄어든 몫으로 숏을 다시 잡는다
+    st = b.run(days=0, hours=3)
+    assert b.ex.count("fut", side="BUY") == 2 and b.ex.count("fut", side="SELL") == 4 and b.ex.count("spot", side="BUY") == 2
+    assert st["check"]["notes"] == [] and st["sleeves"]["BTC"]["qty"] > 0.004 and 0 < st["sleeves"]["BTC"]["short"] <= 0.004
+    b.matches()
+    b.w = {"BTC": 0.0, "ETH": 0.0}  # 다시 아래로: 현물을 다 팔고 숏을 채운다(늘릴 때는 갚지 않는다)
+    st = b.run(days=0, hours=4)
+    assert b.ex.count("spot", side="SELL") == 2 and b.ex.count("fut", side="BUY") == 2 and all(s["qty"] < 1e-4 for s in st["sleeves"].values())
+    b.matches()
+
+
+def test_intraday_failure_is_retried_at_the_next_run_with_the_price_then():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    b.run()
+    b.g = {"BTC": 0, "ETH": 0}
+    b.ex.fault[("fut", "ETH")] = "reject"  # 장중에 ETH 숏을 갚는 주문이 거절됐다
+    st = b.run(days=0, hours=3)
+    assert b.ex.pos["BTC"][0] == 0 and b.ex.pos["ETH"][0] < 0 and "ETH 실패" in " ".join(st["check"]["notes"]) and st["daily"] == "2026-12-02"
+    b.asked.clear()
+    st = b.run(days=0, hours=4)  # 다음 실행이 다시 한다 — 여전히 장중 판단
+    assert b.ex.pos["ETH"][0] == 0 and st["check"]["notes"] == [] and all(live for _, live in b.asked)
+    b.matches()
+
+
+def test_daily_judgment_is_redone_with_closed_candles_until_it_succeeds():
+    b = Bot()
+    b.w, b.g = {"BTC": 1.0, "ETH": 1.0}, {"BTC": 1, "ETH": 1}
+    b.broken = {"ETH"}
+    st = b.run()
+    assert st.get("daily") is None and st["last_run"] is None
+    b.broken, b.asked = set(), []
+    st = b.run(days=0, hours=3)  # 하루 판단이 끝나지 않았으니 다음 실행도 마감 일봉으로
+    assert all(not live for _, live in b.asked) and st["daily"] == st["last_run"] == "2026-12-02"
+    b.asked.clear()
     b.run(days=0, hours=4)
-    assert len(b.ex.posts) == 2
+    assert b.asked and all(live for _, live in b.asked)
+
+
+def test_deposit_and_manual_close_do_not_bring_back_the_daily_judgment():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    b.run()
+    b.ex.spot["USDT"] += 200
+    lb.flow(200)  # last_run 을 지우지만 오늘의 하루 판단은 끝난 것이다
+    b.asked.clear()
+    st = b.run(days=0, hours=3)
+    assert all(live for _, live in b.asked) and abs(st["budget"] - 1200) < 1e-9 and st["last_run"] == "2026-12-02"
+    b.matches()
+    b.ex.by_hand("ETH", "BUY", -b.ex.pos["ETH"][0])  # 손으로 갚은 뒤의 실행도 장중 판단으로 다시 잡는다
+    b.asked.clear()
+    st = b.run(days=0, hours=4)
+    assert all(live for _, live in b.asked) and len(manual_rows()) == 1 and b.ex.pos["ETH"][0] < 0 and st["check"]["notes"] == []
+    b.matches()
+
+
+def test_day_closes_appends_the_price_now_for_the_intraday_judgment():
+    Clock.t = datetime(2026, 12, 1, 12, 0, tzinfo=KST)  # = 03:00 UTC, 12-01 봉이 진행 중
+    lb.datetime = Clock
+    day = lambda d: int(datetime(2026, 11, d, tzinfo=timezone.utc).timestamp() * 1000)
+    k = lambda ms, c: [ms, "0", "0", "0", str(c)]
+    today = int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    lb.pub = lambda url: [k(day(28), 1), k(day(29), 2), k(day(30), 3), k(today, 9)]
+    assert lb.day_closes(lb.SPOT, "/api/v3/klines", "BTC", 10)[1] == [1.0, 2.0, 3.0]
+    dates, px = lb.day_closes(lb.SPOT, "/api/v3/klines", "BTC", 10, live=True)
+    assert dates[-1] == "2026-12-01" and px == [1.0, 2.0, 3.0, 9.0]
+    lb.pub = lambda url: [k(day(28), 1), k(day(29), 2), k(day(30), 3)]  # 오늘 봉이 아직 없으면 판단하지 않는다
+    try:
+        lb.day_closes(lb.SPOT, "/api/v3/klines", "BTC", 10, live=True)
+        raise AssertionError("오늘 봉이 없는데 넘어갔다")
+    except RuntimeError as e:
+        assert "지금 값" in str(e)
+    past = [100.0 + ((n + 1) % 2) for n in range(1100, 0, -1)]  # 100 과 101 을 오가다 어제 100 으로 마감 — 이동평균(100.5) 아래
+    rows = [k(int((datetime(2026, 12, 1, tzinfo=timezone.utc) - timedelta(days=n)).timestamp() * 1000), c) for n, c in zip(range(1100, 0, -1), past)] + [k(today, 150.0)]
+    lb.pub = lambda url: rows
+    w0, g0, sp0, fp0 = lb.signals("BTC")  # 하루 판단: 마감 일봉만
+    w1, g1, sp1, fp1 = lb.signals("BTC", True)  # 장중 판단: 지금 값 150 을 오늘의 임시 종가로
+    assert (w0, g0, sp0, fp0) == (0.0, 0, 100.0, 100.0) and w1 == 1.0 and sp1 == fp1 == 150.0
+    assert g1 == lb.regime(past[-1000:] + [150.0]) == lb.regime(past + [150.0])
+    down = past[:-40] + [100.0 * 0.985 ** i for i in range(1, 41)]  # 40일 내리 내린 뒤(하락장) 지금 값이 크게 되올랐다: 장중 판단은 하락장이 아니다
+    rows = [k(int((datetime(2026, 12, 1, tzinfo=timezone.utc) - timedelta(days=n)).timestamp() * 1000), c) for n, c in zip(range(1100, 0, -1), down)] + [k(today, down[-1] * 1.4)]
+    assert lb.signals("BTC")[1] < 0 and lb.signals("BTC", True)[1] >= 0
 
 
 def test_dry_run_sends_nothing():
@@ -779,8 +899,9 @@ def test_run_leaves_the_ledger_alone_when_it_cannot_explain_the_gap():
     st = b.run()
     b.ex.by_hand("ETH", "SELL", 0.05)  # 손으로 숏을 더 잡았다
     b.ex.pos["BTC"][0] += 0.002  # 체결 내역 없이 포지션만 다르다(7일보다 오래된 체결 따위)
-    now = b.run(days=0, hours=4)  # 오늘 몫이 끝난 뒤의 실행: 고치지 않고 그대로 끝난다
-    assert now == st and not manual_rows() and len(b.ex.posts) == 2
+    now = b.run(days=0, hours=4)  # 장중 실행: 고치지 않고 어긋남만 적는다(판단이 그대로라 주문도 없다)
+    assert now["sleeves"]["ETH"]["short"] == st["sleeves"]["ETH"]["short"] and now["sleeves"]["BTC"]["short"] == st["sleeves"]["BTC"]["short"]
+    assert sum("선물 포지션" in n for n in now["check"]["notes"]) == 2 and not manual_rows() and len(b.ex.posts) == 2
     b.ex.by_hand("ETH", "BUY", 0.1)  # 손으로 잡은 것과 갚은 것이 섞였다
     now = b.run()  # 다음 날: 고치지 않고 어긋남만 적는다(지금까지와 같다)
     assert now["sleeves"]["ETH"]["short"] == st["sleeves"]["ETH"]["short"] and now["sleeves"]["BTC"]["short"] == st["sleeves"]["BTC"]["short"]
@@ -801,8 +922,8 @@ def test_run_goes_on_when_the_manual_close_lookup_fails():
         return real(method, base, path, params)
 
     lb.private = flaky
-    now = b.run(days=0, hours=4)  # 조회가 안 되면 장부를 건드리지 않는다
-    assert now == st and not manual_rows()
+    now = b.run(days=0, hours=4)  # 조회가 안 되면 장부의 숏을 건드리지 않는다(어긋남은 적는다)
+    assert now["sleeves"]["ETH"]["short"] == st["sleeves"]["ETH"]["short"] and any("ETH 선물 포지션" in n for n in now["check"]["notes"]) and not manual_rows()
     now = b.run()  # 다음 날에도 안 되면: 그날 몫은 지금까지처럼 하고 어긋남을 적는다
     assert now["last_run"] == "2026-12-03" and any("ETH 선물 포지션" in n for n in now["check"]["notes"]) and not manual_rows()
     lb.private = b.ex

@@ -1,13 +1,18 @@
 """바이낸스 실전 봇 — 현물 추세추종 + 하락장일 때 쉬는 돈으로 선물 1배 숏.
 RESEARCH.md '현물 봇 + 하락장 선물 숏 조합' 의 B1 을 그대로 옮겼다(2026-11-26 사용자 결정: 업비트 봇을 멈추고 바이낸스 한 곳에서).
 
-판단 (하루 한 번, 09:07 KST = 00:07 UTC, 막 마감한 일봉으로)
+판단 (실행할 때마다 — 2026-12-05 사용자 지시로 하루 한 번에서 바꿨다. 모의를 거치지 않고 실전에 바로)
+  - 하루의 첫 실행(09:07 KST = 00:07 UTC)은 막 마감한 일봉으로 판단한다(하루 판단). 그 뒤의 실행(12 · 16 · 20 · 00 · 04 · 08시 KST)은
+    진행 중인 오늘 봉의 지금 값을 '임시 종가' 로 붙여 같은 식으로 다시 판단한다(장중 판단) — 이동평균의 마지막 값과 30일 z 의 마지막
+    값이 지금 값이다. 장의 문턱 여유는 어제 마감까지의 상태에서 지금 값으로 한 걸음만 간다(장중 상태는 다음 실행으로 넘기지 않는다).
+    하루 판단이 실패로 끝났으면 다음 실행이 마감 일봉으로 다시 한다. 근거와 한계는 RESEARCH.md '4시간마다 판단 — 지금 봇'
+    (등록한 판정은 기각: 2020 ~ 2023 은 낫고 2024 뒤는 못하며 주문이 2.5배라 비용에 약하다).
   - 현물 비중 w = 바이낸스 현물 일봉 종가가 위에 있는 이동평균(20·50·100·200일) 개수 / 4 — 업비트 봇과 같은 앙상블.
   - 장 = 바이낸스 USDT 무기한 일봉 종가의 판별기 (나): 지난 30일 z(30일 로그 수익 ÷ (일 로그 수익 30일 표준편차 × √30))에
     문턱 여유(|z| ≥ 1 이면 추세, |z| < 0.5 로 내려와야 횡보). 하락장·강한 하락장이면 숏.
   - BTC·ETH 를 반반 따로 굴린다(몫). 몫의 평가액 E 중 w × E 는 현물, 하락장이면 나머지 (1 − w) × E 를 선물 지갑으로 옮겨 1배 숏.
     하락장이 아니면 나머지는 현물 지갑에 USDT 로 둔다.
-  - w 나 장이 바뀐 날에만 사고판다. 숏을 줄여야 하면(또는 현물을 살 돈이 숏 증거금에 묶여 있으면) 숏을 다 갚고
+  - w 나 장이 바뀐 때에만 사고판다. 숏을 줄여야 하면(또는 현물을 살 돈이 숏 증거금에 묶여 있으면) 숏을 다 갚고
     증거금을 현물 지갑으로 되돌린 뒤 새 몫으로 다시 잡는다 — 격리 마진의 부분 정산을 짐작하지 않으려고.
   - 업비트 봇의 4시간 매수·터틀 손절은 넣지 않았다. 백테스트 B1 에 없던 규칙이다.
   - BTC 추세 거르개(2026-12-02 사용자 결정 — 모의를 거치지 않고 실전에 바로): BTC 가 아닌 코인(ETH)의 현물 비중을
@@ -40,8 +45,8 @@ RESEARCH.md '현물 봇 + 하락장 선물 숏 조합' 의 B1 을 그대로 옮�
 
 사용법
   python3 scripts/live_binance.py --check            # 키 권한 · 잔고 · 선물 설정 확인 (주문·이체 없음)
-  python3 scripts/live_binance.py --status           # 오늘 신호와 할 일 (주문·이체 없음)
-  python3 scripts/live_binance.py                    # 오늘 몫 실행 (UTC 하루 한 번, 09:00 KST 이후)
+  python3 scripts/live_binance.py --status           # 마감 일봉으로 본 신호 · 지금 값으로 다시 본 신호 · 장부 (주문·이체 없음)
+  python3 scripts/live_binance.py                    # 실행 — 하루의 첫 실행은 마감 일봉으로, 그 뒤는 지금 값으로 판단해 바뀌었으면 사고판다
   python3 scripts/live_binance.py --report           # 누적 성과
   python3 scripts/live_binance.py --deposit 100      # 봇이 굴리는 USDT 를 늘린다 (다음 실행이 비중에 맞춘다)
   python3 scripts/live_binance.py --deposit 9 --futures  # 선물 지갑에 이미 있는 USDT 를 맡긴다 (증거금으로 적고 이체 없음)
@@ -169,15 +174,21 @@ def private(method, base, path, params=None):
 
 # ---------- 시세 · 신호 ----------
 
-def day_closes(base, path, coin, limit):
-    """마감된 일봉(00:00 UTC) 종가를 오래된 순으로. 진행 중인 봉은 빼고, 어제 봉이 없으면 예외 — 하루 늦은 종가로 매매하지 않으려고."""
+def day_closes(base, path, coin, limit, live=False):
+    """마감된 일봉(00:00 UTC) 종가를 오래된 순으로. 진행 중인 봉은 빼고, 어제 봉이 없으면 예외 — 하루 늦은 종가로 매매하지 않으려고.
+    live 면 진행 중인 오늘 봉의 지금 값(마지막 체결가)을 '임시 종가' 로 끝에 붙인다(장중 판단). 오늘 봉이 없으면 예외."""
     ks = pub(f"{base}{path}?symbol={coin}USDT&interval=1d&limit={limit}")
     today = datetime.now(KST).astimezone(timezone.utc).date()
-    rows = [(datetime.fromtimestamp(k[0] / 1000, timezone.utc).date(), float(k[4])) for k in ks]
-    rows = [r for r in rows if r[0] < today]
+    every = [(datetime.fromtimestamp(k[0] / 1000, timezone.utc).date(), float(k[4])) for k in ks]
+    rows = [r for r in every if r[0] < today]
     want = today - timedelta(days=1)
     if not rows or rows[-1][0] != want:
         raise RuntimeError(f"{coin} {path} 일봉이 덜 올라왔다: 마지막 마감 봉 {rows[-1][0] if rows else '없음'}, 있어야 할 봉 {want}")
+    if live:
+        cur = [r for r in every if r[0] == today]
+        if not cur or not cur[-1][1] > 0:
+            raise RuntimeError(f"{coin} {path} 오늘 봉의 지금 값을 읽지 못했다")
+        rows = rows + cur[-1:]
     return [r[0].isoformat() for r in rows], [r[1] for r in rows]
 
 
@@ -216,10 +227,11 @@ def regime(px):
 REGIME_NAME = {2: "강한 상승장", 1: "상승장", 0: "횡보장", -1: "하락장", -2: "강한 하락장"}
 
 
-def signals(coin):
-    """(현물 비중 w, 장, 현물 종가, 선물 종가). 현물 400일 · 선물 1000일 — 문턱 여유는 과거 상태를 따라가니 넉넉히 본다."""
-    _, sp = day_closes(SPOT, "/api/v3/klines", coin, 400)
-    _, fp = day_closes(FAPI, "/fapi/v1/klines", coin, 1000)
+def signals(coin, live=False):
+    """(현물 비중 w, 장, 현물 종가, 선물 종가). 현물 400일 · 선물 1000일 — 문턱 여유는 과거 상태를 따라가니 넉넉히 본다.
+    live 면 지금 값을 오늘의 임시 종가로 붙여 본다(장중 판단) — 돌려주는 값 둘은 그때의 지금 값이다."""
+    _, sp = day_closes(SPOT, "/api/v3/klines", coin, 400, live)
+    _, fp = day_closes(FAPI, "/fapi/v1/klines", coin, 1000, live)
     if len(sp) < max(SMAS) or len(fp) < 4 * Z_DAYS:
         raise RuntimeError(f"{coin} 일봉이 모자란다 (현물 {len(sp)} · 선물 {len(fp)})")
     return signal(sp), regime(fp), sp[-1], fp[-1]
@@ -684,9 +696,8 @@ def run():
     if LIVE and STATE.exists():  # 사용자가 앱에서 손으로 갚은 숏을 먼저 장부에 적는다 — 오늘 몫을 끝낸 뒤라도, 적은 몫은 이번 실행이 다시 맞춘다
         for c in manual_closes(st, skip=failed):
             print(f"{c} 의 수동 정리를 장부에 적었다(주문 · 이체 없음). 이번 실행이 목표 비중에 다시 맞춘다.")
-    if st["last_run"] == day:
-        print(f"{day} 몫은 이미 끝났다.")
-        return
+    live = st.get("daily", st["last_run"]) == day  # 오늘의 하루 판단(마감 일봉)은 끝났다 → 이번은 장중 판단: 지금 값을 오늘의 임시 종가로
+    print("하루 판단 — 막 마감한 일봉으로" if not live else "장중 판단 — 지금 값을 오늘의 임시 종가로")
     notes = []
     try:
         sync_funding(st)
@@ -701,11 +712,11 @@ def run():
     halt = total < st["peak"] * (1 - HALT_DD)
     if halt:
         print(f"평가액 {total:,.2f} 이 최고점 {st['peak']:,.2f} 대비 {HALT_DD * 100:.0f}% 넘게 하락 → 숏을 갚고 현물을 팔고 정지")
-    seen = {}  # 오늘 읽은 신호 — 거르개가 BTC 의 앙상블을 두 번 읽지 않게
+    seen = {}  # 이번에 읽은 신호 — 거르개가 BTC 의 앙상블을 두 번 읽지 않게
 
     def sig(c):
         if c not in seen:
-            seen[c] = signals(c)
+            seen[c] = signals(c, live)
         return seen[c]
 
     for c in COINS:
@@ -717,14 +728,14 @@ def run():
                 rebalance(st, c, 0.0, False, "손실 한도")
             else:
                 own, g, _, _ = sig(c)
-                # 거르개: BTC 신호를 못 읽으면 여기서 예외 → 이 코인은 오늘 몫을 하지 않고 다음 실행이 다시 한다
+                # 거르개: BTC 신호를 못 읽으면 여기서 예외 → 이 코인은 이번 몫을 하지 않고 다음 실행이 다시 한다
                 w = filtered(c, own, sig("BTC")[0]) if BTC_FILTER and c != "BTC" else own
                 pressed = f" (제 앙상블 {own:.2f} 을 BTC 추세 거르개가 누름)" if w != own else ""
                 bear = g < 0
-                s["signal"] = {"day": day, "w": w, "regime": g, "own": own}
+                s["signal"] = {"day": day, "w": w, "regime": g, "own": own, "at": t.isoformat(timespec="minutes"), "live": live}
                 if (w, bear) != (s["w"], s["bear"]) or s.get("rebalance"):
                     print(f"{c} 현물 비중 {s['w']}→{w:.2f}{pressed}, 장 {REGIME_NAME[g]} → {'숏 (1 − w)' if bear else '숏 없음'}")
-                    rebalance(st, c, w, bear, "신호" if (w, bear) != (s["w"], s["bear"]) else "비중 맞춤")
+                    rebalance(st, c, w, bear, ("장중 신호" if live else "신호") if (w, bear) != (s["w"], s["bear"]) else "비중 맞춤")
                 else:
                     print(f"{c} 유지: 현물 비중 {w:.2f}{pressed}, 장 {REGIME_NAME[g]}")
         except Exception:
@@ -741,7 +752,7 @@ def run():
         total += v
     st["start"] = st["start"] or day
     if not failed:
-        st["last_run"] = day
+        st["last_run"] = st["daily"] = day  # daily: 그 매매일의 하루 판단(마감 일봉)을 끝냈다 — 입금 · 출금 · 수동 정리가 last_run 을 지워도 남는다
     st["peak"] = max(st["peak"], total)
     if LIVE and BUDGET and BUDGET != st["env_budget"]:  # 드라이런 장부는 예산이 달라도 상관없다
         notes.append(f".env 의 BINANCE_BUDGET 을 {BUDGET:,.2f} 로 바꿨지만 반영되지 않는다. 증액 · 감액은 --deposit / --withdraw 로 한다")
@@ -749,7 +760,7 @@ def run():
     save_state(st)
     print(f"봇 평가액 {total:,.2f} USDT (넣은 돈 대비 {(total / st['budget'] - 1) * 100:+.2f}%)")
     if failed:
-        print(f"실패한 코인 {', '.join(failed)} 은 다음 실행(12:00 · 16:00 · 20:00 · 00:00 · 04:00 · 08:00 중 가장 가까운 때)에서 다시 한다.")
+        print(f"실패한 코인 {', '.join(failed)} 은 다음 실행(12:00 · 16:00 · 20:00 · 00:00 · 04:00 · 08:00 · 09:07 중 가장 가까운 때)에서 다시 한다.")
         sys.exit(1)
 
 
@@ -892,10 +903,18 @@ def status():
     print(f"모드 {'실전' if LIVE else '드라이런'} · 키 {'있음' if KEYS else '없음'} · 손실 한도 {HALT_DD * 100:.0f}%" + (" · STOP 파일 있음" if STOP.exists() else ""))
     print(f"BTC 추세 거르개 {'켬 — ETH 현물 비중 = min(ETH 앙상블, BTC 앙상블)' if BTC_FILTER else '끔'}")
     raw = {c: signals(c) for c in COINS}
+    try:
+        cur = {c: signals(c, True) for c in COINS}  # 장중 판단이 보는 것: 지금 값을 오늘의 임시 종가로
+    except Exception as e:
+        cur = None
+        print(f"지금 값으로 본 신호를 읽지 못했다: {str(e)[:120]}")
     for c in COINS:
         own, g, sp, fp = raw[c]
         w = filtered(c, own, raw["BTC"][0])
         line = f"{c}: 현물 종가 {sp:,.2f} · 비중 {w:.2f}" + (f"(제 앙상블 {own:.2f} 을 거르개가 누름)" if w != own else "") + f" | 선물 종가 {fp:,.2f} · {REGIME_NAME[g]} → 현물 {w * 100:.0f}%" + (f" + 숏 {(1 - w) * 100:.0f}%" if g < 0 else ", 숏 없음")
+        if cur:
+            wn = filtered(c, cur[c][0], cur["BTC"][0])
+            line += f" | 지금 값({cur[c][2]:,.2f} · {cur[c][3]:,.2f})으로: 비중 {wn:.2f} · {REGIME_NAME[cur[c][1]]}"
         if st:
             s = st["sleeves"][c]
             line += f" | 장부: 현금 {s['cash']:,.2f} · 코인 {s['qty']:.6f} · 증거금 {s['margin']:,.2f} · 숏 {s['short']}" + (" · 확인 안 된 주문 있음" if s.get("pending") else "")

@@ -21,7 +21,7 @@ RESEARCH.md '현물 봇 + 하락장 선물 숏 조합' 의 B1 을 그대로 옮�
   - 주문·이체는 보내기 전에 장부에 먼저 적는다. 주문은 고유 번호(newClientOrderId)로, 이체는 종류·금액·시각으로 바이낸스에 물어
     장부를 맞춘다. 다시 보내는 재시도는 없다. 바이낸스가 5xx·응답 없음이면 결과를 모르는 것으로 보고 다음 실행이 확인한다.
   - 실행할 때마다 장부와 실제 계좌(현물 잔고 · 선물 지갑 · 선물 포지션)를 견줘 어긋나면 적어 둔다(리포트 상태 줄에 뜬다).
-  - 사용자가 앱에서 손으로 갚은 숏은 실행할 때마다(09:07 · 13:07 · 17:07 · 21:07) 먼저 체결 내역에서 찾아 장부에 적고(주문 · 이체 없음),
+  - 사용자가 앱에서 손으로 갚은 숏은 실행할 때마다(09:07 하루 판단 + 00 · 04 · 08 · 12 · 16 · 20시 정각) 먼저 체결 내역에서 찾아 장부에 적고(주문 · 이체 없음),
     그 실행이 목표 비중에 다시 맞춘다 — 하락장이 그대로면 숏을 다시 잡는다(2026-12-05 사용자 지시). 오늘 몫을 끝낸 뒤의 실행도 그렇게 한다.
     손으로 숏을 잡았거나 롱이 있거나 체결 수량이 맞지 않으면 고치지 않고 어긋남만 적는다.
   - 선물은 격리 마진 · 레버리지 1배 · 단방향 포지션. 숏을 처음 잡기 전에 그 심볼을 격리 · 1배로 맞추고, 양방향(hedge) 모드면 숏을 잡지 않는다.
@@ -749,7 +749,7 @@ def run():
     save_state(st)
     print(f"봇 평가액 {total:,.2f} USDT (넣은 돈 대비 {(total / st['budget'] - 1) * 100:+.2f}%)")
     if failed:
-        print(f"실패한 코인 {', '.join(failed)} 은 다음 실행(13:07 · 17:07 · 21:07)에서 다시 한다.")
+        print(f"실패한 코인 {', '.join(failed)} 은 다음 실행(12:00 · 16:00 · 20:00 · 00:00 · 04:00 · 08:00 중 가장 가까운 때)에서 다시 한다.")
         sys.exit(1)
 
 
@@ -782,7 +782,7 @@ def flow(amount, in_futures=False):
         s["rebalance"] = True
     st["peak"] = st["peak"] * (total + amount) / total if total > 0 else total + amount  # 최고점 대비 낙폭 비율은 그대로 둔다
     st["budget"] += amount
-    st["last_run"] = None  # 다음 실행(13:07 · 17:07 · 21:07 · 내일 09:07 중 가장 가까운 때)이 비중을 맞춘다
+    st["last_run"] = None  # 다음 실행(4시간마다 정각 · 내일 09:07 중 가장 가까운 때)이 비중을 맞춘다
     append(FLOWS, ["시각", "금액", "넣은돈_합계", "직전_평가액"], [iso(), round(amount, 4), round(st["budget"], 4), round(total, 4)])
     save_state(st)
     print(f"{'입금' if amount > 0 else '출금'} {abs(amount):,.2f} USDT 반영. 넣은 돈 {st['budget']:,.2f}, 봇 평가액 {total + amount:,.2f} USDT.")
@@ -854,7 +854,7 @@ def manual_closes(st, write=True, skip=()):
         if write:
             s["rebalance"] = True
     if fixed and write:
-        st["last_run"] = None  # 가장 가까운 실행(이번 실행 · 13:07 · 17:07 · 21:07 · 내일 09:07)이 목표 비중에 다시 맞춘다
+        st["last_run"] = None  # 가장 가까운 실행(이번 실행 · 4시간마다 정각 · 내일 09:07)이 목표 비중에 다시 맞춘다
         save_state(st)
     return fixed
 

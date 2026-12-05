@@ -54,6 +54,8 @@ RESEARCH.md '현물 봇 + 하락장 선물 숏 조합' 의 B1 을 그대로 옮�
   python3 scripts/live_binance.py --adopt --preview  # 손으로 갚은 숏이 있으면 무엇을 적을지 보기만 한다 (주문·이체 없음)
   python3 scripts/live_binance.py --adopt            # 손으로 갚은 숏을 지금 장부에 적는다 (주문·이체 없음, 가장 가까운 실행이 목표 비중에 다시 맞춘다)
                                                      # — 실행할 때마다 봇이 스스로 하는 일이라, 다음 실행을 기다리지 않을 때만 쓴다
+  python3 scripts/live_binance.py --peak 1528 --preview  # 부푼 최고점을 내리면 어떻게 되는지 보기만 한다
+  python3 scripts/live_binance.py --peak 1528        # 장부의 최고점(손실 한도의 기준)을 내린다 (주문·이체 없음) — 없는 숏으로 부푼 때에만
 """
 import csv, hashlib, hmac, json, math, os, sys, time, traceback, urllib.error, urllib.request, uuid
 from datetime import datetime, timedelta, timezone
@@ -897,6 +899,35 @@ def adopt(write=True):
         print("장부와 계좌: 맞음")
 
 
+def repeak(to, write=True):
+    """--peak 값: 부푼 최고점을 내린다. 장부의 최고점(손실 한도의 기준)만 고치고 주문 · 이체는 내지 않는다.
+    손으로 갚은 숏을 봇이 모른 채 돌아 '없는 숏' 의 평가 이익으로 최고점이 올라간 때에만 쓴다(2026-12-04 · 05 의 일 —
+    지금은 실행마다 장부를 먼저 맞추니 다시 생기지 않는다). 내리기만 한다: 값은 지금 최고점보다 낮고, 마지막 실행이 적은
+    평가액보다 낮지 않아야 한다(최고점은 실행 때의 평가액 아래일 수 없다). 고친 내역은 장부의 peak_fixes 에 남긴다."""
+    if not STATE.exists():
+        print("아직 장부가 없다.")
+        return
+    st = load_state()
+    if any(s.get("pending") for s in st["sleeves"].values()):
+        print("확인이 끝나지 않은 주문 · 이체가 있다. 다음 실행이 끝난 뒤에 다시 한다.")
+        return
+    h = history()
+    last = h[-1][1] if h else 0.0
+    old = st["peak"]
+    if not last - 0.005 <= to < old - 0.005:
+        print(f"고치지 않는다: 값 {to:,.2f} 은 마지막 실행이 적은 평가액 {last:,.2f} 이상이고 지금 최고점 {old:,.2f} 보다 낮아야 한다(내리기만 한다).")
+        return
+    print(f"최고점 {old:,.2f} → {to:,.2f} USDT. 손실 한도 {HALT_DD * 100:.0f}% 의 정지선 {old * (1 - HALT_DD):,.2f} → {to * (1 - HALT_DD):,.2f} USDT (마지막 실행의 평가액 {last:,.2f}).")
+    if not write:
+        print("보기만 했다(--preview). 고치려면 --preview 없이 다시 한다.")
+        return
+    (DIR / f"state.before-peak-{now():%Y%m%d-%H%M%S}.json").write_text(STATE.read_text())  # 고치기 전 장부를 남긴다
+    st["peak_fixes"] = st.get("peak_fixes", []) + [{"at": iso(), "from": old, "to": to}]
+    st["peak"] = to
+    save_state(st)
+    print("장부의 최고점을 고쳤다(주문 · 이체 없음).")
+
+
 def status():
     """오늘 신호와 장부 — 주문 · 이체 없이 보기만 한다."""
     st = load_state() if STATE.exists() else None
@@ -987,12 +1018,15 @@ if __name__ == "__main__":
     cmd = next((a for a in args if a.startswith("--")), "")
     if "--adopt" in args:
         adopt(write="--preview" not in args)
-    elif cmd in ("--deposit", "--withdraw"):
+    elif cmd in ("--deposit", "--withdraw", "--peak"):
         try:
             amount = float(args[args.index(cmd) + 1].replace(",", ""))
             assert amount > 0
         except (IndexError, ValueError, AssertionError):
             sys.exit(f"사용법: python3 scripts/live_binance.py {cmd} 금액(USDT)")
-        flow(amount if cmd == "--deposit" else -amount, in_futures="--futures" in args)
+        if cmd == "--peak":
+            repeak(amount, write="--preview" not in args)
+        else:
+            flow(amount if cmd == "--deposit" else -amount, in_futures="--futures" in args)
     else:
         {"--check": check, "--report": report, "--status": status}.get(cmd, run)()

@@ -943,6 +943,34 @@ def test_run_does_not_look_for_manual_closes_while_an_order_is_unsettled():
     b.matches()
 
 
+def test_peak_can_only_be_lowered_and_not_below_the_last_recorded_equity():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    b.run()
+    b.ex.px = {"BTC": 57_000.0, "ETH": 1_900.0}
+    st = b.run()  # 숏이 5% 벌었다: 최고점이 따라 오른다
+    last = sum(b.worth().values())
+    assert abs(st["peak"] - last) < 0.01 and last > 1_045
+    lb.STATE.write_text(json.dumps({**st, "peak": 1_200.0}))  # 없는 숏으로 부푼 최고점(가정)
+    posts, xfers = len(b.ex.posts), len(b.ex.xfers)
+    lb.repeak(1_100.0, write=False)  # 보기만
+    assert b.st["peak"] == 1_200.0
+    lb.repeak(1_300.0)  # 올리지 않는다
+    lb.repeak(1_000.0)  # 마지막 실행이 적은 평가액 아래로 내리지 않는다
+    assert b.st["peak"] == 1_200.0 and "peak_fixes" not in b.st and not list(lb.DIR.glob("state.before-peak-*.json"))
+    lb.repeak(round(last, 2) + 0.01)
+    now = b.st
+    assert abs(now["peak"] - last) < 0.02 and now["peak_fixes"][0]["from"] == 1_200.0 and now["sleeves"] == st["sleeves"] and now["last_run"] == st["last_run"]
+    assert len(b.ex.posts) == posts and len(b.ex.xfers) == xfers and len(list(lb.DIR.glob("state.before-peak-*.json"))) == 1
+    b.ex.px = {"BTC": 86_400.0, "ETH": 2_880.0}  # +44%: 평가액 571 — 부푼 최고점(정지선 600)이었으면 멈췄을 자리, 고친 최고점(정지선 524)으로는 계속 간다
+    st = b.run()
+    assert not lb.STOP.exists() and 560 < sum(b.worth().values()) < 580 and b.ex.pos["BTC"][0] < 0
+    b.ex.px = {"BTC": 90_000.0, "ETH": 3_000.0}  # +50%: 평가액 512 — 정지선 아래라 숏을 갚고 멈춘다
+    st = b.run()
+    assert lb.STOP.exists() and b.ex.pos["BTC"][0] == b.ex.pos["ETH"][0] == 0
+    b.matches()
+
+
 def test_adopt_does_nothing_in_dry_run():
     b = Bot()
     b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}

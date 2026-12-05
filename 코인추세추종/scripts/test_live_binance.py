@@ -670,12 +670,11 @@ def manual_rows():
 def test_adopt_books_a_manual_close_and_the_nearest_run_shorts_again():
     b = Bot()
     b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
-    b.run()
+    st = b.run()
     b.ex.px = {"BTC": 57_000.0, "ETH": 1_900.0}
     for c in COINS:  # 사용자가 앱에서 두 숏을 손으로 다 갚았다
         b.ex.by_hand(c, "BUY", -b.ex.pos[c][0])
-    st = b.run()  # 봇은 모른다: 신호가 그대로라 아무것도 하지 않고 어긋남만 적는다
-    assert sum("선물 포지션" in n for n in st["check"]["notes"]) == 2 and st["sleeves"]["ETH"]["short"] == 0.247
+    assert st["sleeves"]["ETH"]["short"] == 0.247
     posts, xfers = len(b.ex.posts), len(b.ex.xfers)
     lb.adopt(write=False)  # 보기만 — 장부는 그대로
     assert b.st == st and not manual_rows()
@@ -688,10 +687,10 @@ def test_adopt_books_a_manual_close_and_the_nearest_run_shorts_again():
     rows = manual_rows()
     assert len(rows) == 2 and all(r["번호"].startswith("manual-") and r["상태"] == "MANUAL" and r["구분"].startswith("숏 갚기") for r in rows)
     st = b.run(days=0, hours=4)  # 가장 가까운 실행이 목표 비중에 다시 맞춘다: 하락장 그대로라 숏을 다시 잡는다
-    assert b.ex.count("fut", side="SELL") == 4 and b.ex.count("fut", side="BUY") == 0 and st["check"]["notes"] == [] and st["last_run"] == "2026-12-03"
+    assert b.ex.count("fut", side="SELL") == 4 and b.ex.count("fut", side="BUY") == 0 and st["check"]["notes"] == [] and st["last_run"] == "2026-12-02"
     b.matches()
     lb.adopt()  # 맞으면 더 적지 않는다
-    assert len(manual_rows()) == 2 and b.st["last_run"] == "2026-12-03"
+    assert len(manual_rows()) == 2 and b.st["last_run"] == "2026-12-02"
     b.ex.by_hand("ETH", "BUY", -b.ex.pos["ETH"][0])  # 며칠 안에 또 손으로 갚아도 앞서 적은 체결은 다시 세지 않는다
     lb.adopt()
     assert len(manual_rows()) == 3 and b.st["sleeves"]["ETH"]["short"] == 0
@@ -725,6 +724,102 @@ def test_adopt_leaves_the_ledger_alone_when_it_cannot_explain_the_gap():
     lb.adopt()
     assert b.st["sleeves"] == st["sleeves"] and b.st["last_run"] == st["last_run"] and not manual_rows()
     assert not b.ex.posts[2:] and len(b.ex.xfers) == 2
+
+
+def test_run_books_a_manual_close_by_itself_and_shorts_again():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    b.run()
+    b.ex.px = {"BTC": 57_000.0, "ETH": 1_900.0}
+    for c in COINS:  # 09:07 실행 뒤에 사용자가 앱에서 두 숏을 손으로 다 갚았다
+        b.ex.by_hand(c, "BUY", -b.ex.pos[c][0])
+    st = b.run(days=0, hours=4)  # 13:07 — 오늘 몫은 끝났지만 수동 정리를 먼저 적고, 하락장 그대로라 숏을 다시 잡는다
+    rows = manual_rows()
+    assert len(rows) == 2 and all(r["번호"].startswith("manual-") and r["상태"] == "MANUAL" and r["구분"].startswith("숏 갚기") for r in rows)
+    assert b.ex.count("fut", side="SELL") == 4 and b.ex.count("fut", side="BUY") == 0  # 봇은 갚는 주문을 내지 않았다
+    assert st["check"]["notes"] == [] and st["last_run"] == "2026-12-02" and not st["sleeves"]["ETH"].get("rebalance")
+    assert len(list(lb.DIR.glob("state.before-adopt-*.json"))) == 1  # 고치기 전 장부를 남겼다
+    b.matches()
+    n = len(b.ex.posts)
+    st = b.run(days=0, hours=4)  # 17:07 — 더 할 일이 없다
+    assert len(b.ex.posts) == n and len(manual_rows()) == 2 and st["last_run"] == "2026-12-02"
+    assert len(list(lb.DIR.glob("state.before-adopt-*.json"))) == 1
+
+
+def test_run_books_a_manual_close_before_the_daily_decision():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    b.run()
+    b.ex.px = {"BTC": 57_000.0, "ETH": 1_900.0}
+    b.ex.by_hand("ETH", "BUY", -b.ex.pos["ETH"][0])  # 밤사이 ETH 숏만 손으로 갚았다(번 숏)
+    b.ex.px = {"BTC": 50_000.0, "ETH": 1_600.0}  # 그 뒤로 더 내렸다 — 없는 숏을 장부에 둔 채 셈하면 평가액 · 최고점이 부푼다
+    st = b.run()  # 다음 날 09:07: 먼저 적고, 그날 판단(하락장 그대로)대로 ETH 숏만 다시 잡는다
+    assert len(manual_rows()) == 1 and b.ex.count("fut", "ETH", "SELL") == 2 and b.ex.count("fut", "BTC") == 1 and b.ex.count("fut", side="BUY") == 0
+    assert st["check"]["notes"] == [] and st["last_run"] == "2026-12-03"
+    b.matches()
+    worth = sum(b.worth().values())
+    assert worth < 1_115 and st["peak"] < 1_115  # BTC 숏 +83 · ETH 숏 +25(갚은 값까지만). 없는 ETH 숏으로 셈했으면 +99 가 붙어 1,180 을 넘는다
+    assert abs(st["peak"] - worth) < 2
+
+
+def test_run_books_a_partial_manual_close_and_tops_the_short_up():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    b.run()
+    b.ex.by_hand("ETH", "BUY", 0.1)  # 일부만 갚았다
+    st = b.run(days=0, hours=4)
+    assert len(manual_rows()) == 1 and st["check"]["notes"] == [] and b.ex.count("fut", "ETH", "BUY") == 0
+    assert abs(st["sleeves"]["ETH"]["short"] - 0.247) < 0.002 and b.ex.count("fut", "ETH", "SELL") == 2 and b.ex.count("fut", "BTC") == 1
+    b.matches()
+
+
+def test_run_leaves_the_ledger_alone_when_it_cannot_explain_the_gap():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    st = b.run()
+    b.ex.by_hand("ETH", "SELL", 0.05)  # 손으로 숏을 더 잡았다
+    b.ex.pos["BTC"][0] += 0.002  # 체결 내역 없이 포지션만 다르다(7일보다 오래된 체결 따위)
+    now = b.run(days=0, hours=4)  # 오늘 몫이 끝난 뒤의 실행: 고치지 않고 그대로 끝난다
+    assert now == st and not manual_rows() and len(b.ex.posts) == 2
+    b.ex.by_hand("ETH", "BUY", 0.1)  # 손으로 잡은 것과 갚은 것이 섞였다
+    now = b.run()  # 다음 날: 고치지 않고 어긋남만 적는다(지금까지와 같다)
+    assert now["sleeves"]["ETH"]["short"] == st["sleeves"]["ETH"]["short"] and now["sleeves"]["BTC"]["short"] == st["sleeves"]["BTC"]["short"]
+    assert sum("선물 포지션" in n for n in now["check"]["notes"]) == 2 and not manual_rows() and len(b.ex.posts) == 2
+    assert not list(lb.DIR.glob("state.before-adopt-*.json"))
+
+
+def test_run_goes_on_when_the_manual_close_lookup_fails():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    st = b.run()
+    b.ex.by_hand("ETH", "BUY", 0.1)
+    real = b.ex.__call__
+
+    def flaky(method, base, path, params=None):
+        if path == "/fapi/v1/userTrades" and "orderId" not in (params or {}):
+            raise OSError("체결 내역 조회 실패 (가정)")
+        return real(method, base, path, params)
+
+    lb.private = flaky
+    now = b.run(days=0, hours=4)  # 조회가 안 되면 장부를 건드리지 않는다
+    assert now == st and not manual_rows()
+    now = b.run()  # 다음 날에도 안 되면: 그날 몫은 지금까지처럼 하고 어긋남을 적는다
+    assert now["last_run"] == "2026-12-03" and any("ETH 선물 포지션" in n for n in now["check"]["notes"]) and not manual_rows()
+    lb.private = b.ex
+    now = b.run(days=0, hours=4)  # 조회가 돌아오면 그 실행이 적고 다시 맞춘다
+    assert len(manual_rows()) == 1 and now["check"]["notes"] == [] and b.ex.count("fut", "ETH", "SELL") == 2
+    b.matches()
+
+
+def test_run_does_not_look_for_manual_closes_while_an_order_is_unsettled():
+    b = Bot()
+    b.w, b.g = {"BTC": 0.0, "ETH": 0.0}, {"BTC": -1, "ETH": -1}
+    b.ex.fault[("fut", "ETH")] = "timeout"  # ETH 숏 주문은 처리됐지만 응답을 못 받았다: 장부 숏 0 · 실제 숏 0.247
+    st = b.run()
+    assert st["sleeves"]["ETH"].get("pending") and st["sleeves"]["ETH"]["short"] == 0
+    st = b.run(days=0, hours=4)  # 먼저 그 주문을 확인해 장부에 적는다 — 수동 체결로 잘못 읽지 않는다
+    assert st["sleeves"]["ETH"]["short"] == 0.247 and not manual_rows() and st["check"]["notes"] == []
+    b.matches()
 
 
 def test_adopt_does_nothing_in_dry_run():

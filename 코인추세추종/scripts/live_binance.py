@@ -21,6 +21,9 @@ RESEARCH.md '현물 봇 + 하락장 선물 숏 조합' 의 B1 을 그대로 옮�
   - 주문·이체는 보내기 전에 장부에 먼저 적는다. 주문은 고유 번호(newClientOrderId)로, 이체는 종류·금액·시각으로 바이낸스에 물어
     장부를 맞춘다. 다시 보내는 재시도는 없다. 바이낸스가 5xx·응답 없음이면 결과를 모르는 것으로 보고 다음 실행이 확인한다.
   - 실행할 때마다 장부와 실제 계좌(현물 잔고 · 선물 지갑 · 선물 포지션)를 견줘 어긋나면 적어 둔다(리포트 상태 줄에 뜬다).
+  - 사용자가 앱에서 손으로 갚은 숏은 실행할 때마다(09:07 · 13:07 · 17:07 · 21:07) 먼저 체결 내역에서 찾아 장부에 적고(주문 · 이체 없음),
+    그 실행이 목표 비중에 다시 맞춘다 — 하락장이 그대로면 숏을 다시 잡는다(2026-12-05 사용자 지시). 오늘 몫을 끝낸 뒤의 실행도 그렇게 한다.
+    손으로 숏을 잡았거나 롱이 있거나 체결 수량이 맞지 않으면 고치지 않고 어긋남만 적는다.
   - 선물은 격리 마진 · 레버리지 1배 · 단방향 포지션. 숏을 처음 잡기 전에 그 심볼을 격리 · 1배로 맞추고, 양방향(hedge) 모드면 숏을 잡지 않는다.
   - 펀딩비는 바이낸스 펀딩 내역을 읽어 그 몫의 선물 증거금에 더한다.
   - live_binance/STOP 파일이 있으면 아무것도 하지 않는다. 평가액이 최고점 대비 BINANCE_HALT_DD 이상 빠지면 숏을 갚고
@@ -44,7 +47,8 @@ RESEARCH.md '현물 봇 + 하락장 선물 숏 조합' 의 B1 을 그대로 옮�
   python3 scripts/live_binance.py --deposit 9 --futures  # 선물 지갑에 이미 있는 USDT 를 맡긴다 (증거금으로 적고 이체 없음)
   python3 scripts/live_binance.py --withdraw 50      # 줄인다
   python3 scripts/live_binance.py --adopt --preview  # 손으로 갚은 숏이 있으면 무엇을 적을지 보기만 한다 (주문·이체 없음)
-  python3 scripts/live_binance.py --adopt            # 손으로 갚은 숏을 장부에 적는다 (주문·이체 없음, 가장 가까운 실행이 목표 비중에 다시 맞춘다)
+  python3 scripts/live_binance.py --adopt            # 손으로 갚은 숏을 지금 장부에 적는다 (주문·이체 없음, 가장 가까운 실행이 목표 비중에 다시 맞춘다)
+                                                     # — 실행할 때마다 봇이 스스로 하는 일이라, 다음 실행을 기다리지 않을 때만 쓴다
 """
 import csv, hashlib, hmac, json, math, os, sys, time, traceback, urllib.error, urllib.request, uuid
 from datetime import datetime, timedelta, timezone
@@ -664,9 +668,6 @@ def run():
     DIR.mkdir(parents=True, exist_ok=True)
     st = load_state()
     print(f"넣은 돈 {st['budget']:,.2f} USDT")
-    if st["last_run"] == day:
-        print(f"{day} 몫은 이미 끝났다.")
-        return
     failed = {}
 
     def fail(c):
@@ -680,6 +681,12 @@ def run():
                 settle(st, c)
             except Exception:
                 fail(c)
+    if LIVE and STATE.exists():  # 사용자가 앱에서 손으로 갚은 숏을 먼저 장부에 적는다 — 오늘 몫을 끝낸 뒤라도, 적은 몫은 이번 실행이 다시 맞춘다
+        for c in manual_closes(st, skip=failed):
+            print(f"{c} 의 수동 정리를 장부에 적었다(주문 · 이체 없음). 이번 실행이 목표 비중에 다시 맞춘다.")
+    if st["last_run"] == day:
+        print(f"{day} 몫은 이미 끝났다.")
+        return
     notes = []
     try:
         sync_funding(st)
@@ -789,12 +796,72 @@ def flow(amount, in_futures=False):
         print("장부 현금에서 뺐다. 현물 지갑에서 바로 꺼내도 된다.")
 
 
-def adopt(write=True):
-    """사용자가 바이낸스에서 손으로 갚은 숏을 장부에 적는다. 체결 내역을 읽고 장부만 고친다 — 주문 · 이체는 내지 않는다.
+def manual_closes(st, write=True, skip=()):
+    """사용자가 바이낸스에서 손으로 갚은 숏을 체결 내역에서 찾아 장부에 적는다 — 주문 · 이체는 내지 않는다. 적은(찾은) 코인들을 돌려준다.
     장부의 숏보다 실제 포지션이 작을 때만: 봇이 내지 않은(번호가 ct- 로 시작하지 않는) 최근 7일의 선물 체결을 찾아, 모두 갚기(매수)이고
     그 수량의 합이 장부와 실제의 차이와 같으면 체결가 · 수수료로 '숏 갚기' 를 적는다. 손으로 숏을 잡은 체결이 섞였거나 롱이 있거나
-    수량이 맞지 않으면 그 코인은 고치지 않는다. 고친 뒤에는 입금 · 출금처럼 가장 가까운 실행이 목표 비중에 다시 맞춘다
-    (하락장이 그대로면 숏을 다시 잡는다). write=False 면 찾은 것을 보여 주기만 한다."""
+    수량이 맞지 않으면 그 코인은 고치지 않는다(까닭을 적는다). 확인이 끝나지 않은 주문 · 이체가 있는 몫과 skip 의 코인은 보지 않는다.
+    적은 몫은 다시 맞추게 표시하고 last_run 을 지운다 — 입금 · 출금처럼 가장 가까운 실행이 목표 비중에 다시 맞춘다
+    (하락장이 그대로면 숏을 다시 잡는다). 조회가 실패한 코인은 건너뛴다(장부 그대로). write=False 면 찾은 것을 보여 주기만 한다."""
+    done = TRADES.read_text() if TRADES.exists() else ""
+    fixed, kept = [], False
+    for c in COINS:
+        s, sym = st["sleeves"][c], f"{c}USDT"
+        if c in skip or s.get("pending"):
+            continue
+        try:
+            real = -float(position(c).get("positionAmt", 0))  # 실제 숏 수량(롱이면 −)
+            gap = s["short"] - real
+            if abs(gap) < 1e-9:
+                continue
+            if real < -1e-9 or gap < 0:
+                print(f"{c}: 실제 포지션 {-real:+.4f} · 장부 숏 {-s['short']:+.4f} — 손으로 갚은 경우가 아니라 고치지 않는다.")
+                continue
+            orders = {}
+            for f in private("GET", FAPI, "/fapi/v1/userTrades", {"symbol": sym, "limit": 1000}):  # 시각을 주지 않으면 최근 7일
+                orders.setdefault(f["orderId"], []).append(f)
+            mine = []
+            for oid, fills in sorted(orders.items(), key=lambda kv: min(int(f["time"]) for f in kv[1])):
+                if f"manual-{oid}" in done:
+                    continue  # 이미 적은 수동 체결
+                if str(private("GET", FAPI, "/fapi/v1/order", {"symbol": sym, "orderId": oid}).get("clientOrderId", "")).startswith("ct-"):
+                    continue  # 봇이 낸 주문
+                mine.append((oid, fills))
+            if any(f["side"] != "BUY" for _, fills in mine for f in fills):
+                print(f"{c}: 손으로 숏을 잡은(매도) 체결이 섞여 있어 고치지 않는다.")
+                continue
+            qty = sum(float(f["qty"]) for _, fills in mine for f in fills)
+            if abs(qty - gap) > 1e-9:
+                print(f"{c}: 손으로 갚은 체결 합 {qty:.4f} 이 장부와 실제의 차이 {gap:.4f} 와 달라 고치지 않는다(최근 7일 체결만 본다).")
+                continue
+            if write and not kept and STATE.exists():
+                (DIR / f"state.before-adopt-{now():%Y%m%d-%H%M%S}.json").write_text(STATE.read_text())  # 고치기 전 장부를 남긴다
+                kept = True
+            for oid, fills in mine:
+                q, usdt = sum(float(f["qty"]) for f in fills), sum(float(f["quoteQty"]) for f in fills)
+                fee = sum(float(f["commission"]) * usdt_price(f["commissionAsset"]) for f in fills)
+                theirs = sum(float(f["realizedPnl"]) for f in fills)
+                at = datetime.fromtimestamp(max(int(f["time"]) for f in fills) / 1000, KST).isoformat(timespec="seconds")
+                print(f"{c}: 손으로 갚은 {q:g} 개 @ {usdt / q:,.2f} ({at}) — 장부로 본 손익 {q * s['entry'] - usdt:+,.2f} · 바이낸스가 적은 실현 손익 {theirs:+,.2f} · 수수료 {fee:.4f}")
+                if write:
+                    p = plan(c, "수동 정리", s["w"], s["bear"], kind="fut", side="BUY")
+                    p.update(id=f"manual-{oid}", at=at)
+                    apply_order(st, c, p, q, usdt, 0.0, fee, "MANUAL")
+        except Exception as e:
+            print(f"주의: {c} 수동 체결 확인 실패: {str(e)[:120]}")
+            continue
+        fixed.append(c)
+        if write:
+            s["rebalance"] = True
+    if fixed and write:
+        st["last_run"] = None  # 가장 가까운 실행(이번 실행 · 13:07 · 17:07 · 21:07 · 내일 09:07)이 목표 비중에 다시 맞춘다
+        save_state(st)
+    return fixed
+
+
+def adopt(write=True):
+    """--adopt: 손으로 갚은 숏을 지금 장부에 적는다(manual_closes — 주문 · 이체 없음). 실행할 때마다 봇이 스스로 하는 일이라,
+    다음 실행을 기다리지 않고 바로 맞추거나 --preview 로 무엇이 적힐지 미리 볼 때 쓴다."""
     if not (LIVE and KEYS and STATE.exists()):
         print("실전 장부가 있을 때만 쓴다(BINANCE_LIVE=1 · 키 · 장부).")
         return
@@ -803,60 +870,17 @@ def adopt(write=True):
         print("확인이 끝나지 않은 주문 · 이체가 있다. 다음 실행이 끝난 뒤에 다시 한다.")
         return
     if write:
-        (DIR / f"state.before-adopt-{now():%Y%m%d-%H%M%S}.json").write_text(STATE.read_text())  # 고치기 전 장부를 남긴다
         try:
             sync_funding(st)  # 갚기 전까지 받은 펀딩을 먼저 적는다
         except Exception as e:
             print(f"주의: 펀딩 내역 조회 실패: {str(e)[:120]}")
-    done = TRADES.read_text() if TRADES.exists() else ""
-    fixed = []
-    for c in COINS:
-        s, sym = st["sleeves"][c], f"{c}USDT"
-        real = -float(position(c).get("positionAmt", 0))  # 실제 숏 수량(롱이면 −)
-        gap = s["short"] - real
-        if abs(gap) < 1e-9:
-            continue
-        if real < -1e-9 or gap < 0:
-            print(f"{c}: 실제 포지션 {-real:+.4f} · 장부 숏 {-s['short']:+.4f} — 손으로 갚은 경우가 아니라 고치지 않는다.")
-            continue
-        orders = {}
-        for f in private("GET", FAPI, "/fapi/v1/userTrades", {"symbol": sym, "limit": 1000}):  # 시각을 주지 않으면 최근 7일
-            orders.setdefault(f["orderId"], []).append(f)
-        mine = []
-        for oid, fills in sorted(orders.items(), key=lambda kv: min(int(f["time"]) for f in kv[1])):
-            if f"manual-{oid}" in done:
-                continue  # 이미 적은 수동 체결
-            if str(private("GET", FAPI, "/fapi/v1/order", {"symbol": sym, "orderId": oid}).get("clientOrderId", "")).startswith("ct-"):
-                continue  # 봇이 낸 주문
-            mine.append((oid, fills))
-        if any(f["side"] != "BUY" for _, fills in mine for f in fills):
-            print(f"{c}: 손으로 숏을 잡은(매도) 체결이 섞여 있어 고치지 않는다.")
-            continue
-        qty = sum(float(f["qty"]) for _, fills in mine for f in fills)
-        if abs(qty - gap) > 1e-9:
-            print(f"{c}: 손으로 갚은 체결 합 {qty:.4f} 이 장부와 실제의 차이 {gap:.4f} 와 달라 고치지 않는다(최근 7일 체결만 본다).")
-            continue
-        for oid, fills in mine:
-            q, usdt = sum(float(f["qty"]) for f in fills), sum(float(f["quoteQty"]) for f in fills)
-            fee = sum(float(f["commission"]) * usdt_price(f["commissionAsset"]) for f in fills)
-            theirs = sum(float(f["realizedPnl"]) for f in fills)
-            at = datetime.fromtimestamp(max(int(f["time"]) for f in fills) / 1000, KST).isoformat(timespec="seconds")
-            print(f"{c}: 손으로 갚은 {q:g} 개 @ {usdt / q:,.2f} ({at}) — 장부로 본 손익 {q * s['entry'] - usdt:+,.2f} · 바이낸스가 적은 실현 손익 {theirs:+,.2f} · 수수료 {fee:.4f}")
-            if write:
-                p = plan(c, "수동 정리", s["w"], s["bear"], kind="fut", side="BUY")
-                p.update(id=f"manual-{oid}", at=at)
-                apply_order(st, c, p, q, usdt, 0.0, fee, "MANUAL")
-        fixed.append(c)
-        if write:
-            s["rebalance"] = True
+    fixed = manual_closes(st, write)
     if not fixed:
         print("장부에 적을 수동 체결이 없다.")
         return
     if not write:
         print("보기만 했다(--preview). 장부에 적으려면 --preview 없이 다시 한다.")
         return
-    st["last_run"] = None  # 가장 가까운 실행(13:07 · 17:07 · 21:07 · 내일 09:07, 또는 손으로 돌린 실행)이 목표 비중에 다시 맞춘다
-    save_state(st)
     print(f"{' · '.join(fixed)} 의 수동 정리를 장부에 적었다(주문 · 이체 없음). 가장 가까운 실행이 목표 비중에 다시 맞춘다 — 하락장이 그대로면 숏을 다시 잡는다.")
     if not reconcile(st):
         print("장부와 계좌: 맞음")
